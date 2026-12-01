@@ -1,0 +1,34 @@
+[package]
+name = "mediaxray"
+version = "0.1.0"
+description = "MediaXray - fast local AI & VFX media browser and metadata inspector"
+edition = "2021"
+
+[lib]
+name = "mediaxray_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "tga"] }
+notify = "6"
+rfd = "0.15"
+trash = "5"
+sha2 = "0.10"
+url = "2"
+percent-encoding = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "fs"] }
+walkdir = "2"
+chrono = { version = "0.4", features = ["clock"] }
+regex = "1"
+quick-xml = "0.36"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }

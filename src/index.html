@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MediaXray</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header id="topbar" class="topbar"></header>
+    <main id="workspace" class="workspace">
+      <section id="col-left" class="col-left" aria-label="Media Browser"></section>
+      <div id="split-cols" class="splitter splitter-v" role="separator" aria-orientation="vertical" title="Drag to resize panels"></div>
+      <section id="col-right" class="col-right" aria-label="Preview and Metadata Inspector">
+        <div id="preview-pane" class="preview-pane"></div>
+        <div id="split-right" class="splitter splitter-h" role="separator" aria-orientation="horizontal" title="Drag to resize preview"></div>
+        <div id="inspector-pane" class="inspector-pane"></div>
+      </section>
+    </main>
+  </div>
+  <div id="lightbox-root"></div>
+  <div id="modal-root"></div>
+  <div id="menu-root"></div>
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
