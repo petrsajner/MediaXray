@@ -18,11 +18,12 @@ use mp4_mkv::{matroska_has_alpha, parse_mp4_file};
 use png::parse_png_bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 use webp_gif_svg::{parse_gif_bytes, parse_psd_bytes, parse_svg_bytes, parse_webp_bytes};
 use writer::{clean_media_file, edit_media_file, CleanMode, WriteResult};
 use xmp::{parse_xmp_xml, EditableMetadata, ParsedXmp};
@@ -74,7 +75,7 @@ pub struct FullMetadata {
     pub supports_lossless_edit: bool,
 }
 
-/// Lightweight badge + searchable prompt text returned by fast background folder scanning.
+/// Lightweight badge + searchable metadata text returned by fast viewport-prioritized scanning & disk cache.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickMetaBadge {
@@ -87,7 +88,88 @@ pub struct QuickMetaBadge {
     pub duration_secs: Option<f64>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub meta_snippet: Option<String>,
     pub search_text: String,
+    #[serde(default)]
+    pub probed: bool,
+}
+
+const FOLDER_CACHE_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiskCachedEntry {
+    size: u64,
+    modified: u64,
+    badge: QuickMetaBadge,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiskFolderCache {
+    version: u32,
+    entries: HashMap<String, DiskCachedEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileSigInput {
+    pub path: String,
+    pub size: u64,
+    pub modified: u64,
+}
+
+fn folder_cache_file(app: &AppHandle, folder_path: &str) -> Option<PathBuf> {
+    let dir = app.path().app_cache_dir().ok()?.join("folder_meta");
+    let _ = std::fs::create_dir_all(&dir);
+    let norm = folder_path
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase();
+    let mut hasher = Sha256::new();
+    hasher.update(norm.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Some(dir.join(format!("{hex}.json")))
+}
+
+fn read_disk_folder_cache(file: &Path) -> DiskFolderCache {
+    let Ok(bytes) = std::fs::read(file) else {
+        return DiskFolderCache {
+            version: FOLDER_CACHE_VERSION,
+            entries: HashMap::new(),
+        };
+    };
+    let parsed: DiskFolderCache = serde_json::from_slice(&bytes).unwrap_or_default();
+    if parsed.version != FOLDER_CACHE_VERSION {
+        return DiskFolderCache {
+            version: FOLDER_CACHE_VERSION,
+            entries: HashMap::new(),
+        };
+    }
+    parsed
+}
+
+fn write_disk_folder_cache(file: &Path, cache: &DiskFolderCache) {
+    if let Ok(json) = serde_json::to_vec(cache) {
+        let tmp = file.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, file);
+        }
+    }
+}
+
+fn truncate_utf8_safe(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
 }
 
 pub struct MetadataCacheState {
@@ -337,173 +419,168 @@ pub fn inspect_file_sync(path_str: &str, include_ffprobe: bool) -> Result<FullMe
     let mut c2pa_blobs: Vec<Vec<u8>> = Vec::new();
     let mut has_c2pa_box = false;
 
-    // Fast format-specific binary header parsing in pure Rust
-    match ext.as_str() {
-        "png" => {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Some(p) = parse_png_bytes(&bytes) {
-                    meta.technical.width = p.width;
-                    meta.technical.height = p.height;
-                    if let Some(bd) = p.bit_depth {
-                        meta.technical.bit_depth = Some(format!("{bd}-bit"));
+    // Fast format-specific binary header parsing in pure Rust — dispatch images by MAGIC BYTES first
+    // so mismatched extensions (e.g. JPEG saved as .png) still extract full EXIF/XMP/C2PA/dimensions!
+    match kind {
+        MediaKind::Image => {
+            if ext == "exr" {
+                if let Some(exr) = parse_exr_file(path) {
+                    meta.technical.width = exr.width;
+                    meta.technical.height = exr.height;
+                    meta.technical.has_alpha = exr.channels.iter().any(|c| c.starts_with("A "));
+                    meta.technical.bit_depth = Some(if exr.channels.iter().any(|c| c.contains("FLOAT")) {
+                        "32-bit float".to_string()
+                    } else {
+                        "16-bit half".to_string()
+                    });
+                    if let Some(comp) = exr.compression {
+                        meta.technical.video_codec = Some(format!("EXR {comp}"));
                     }
-                    if let Some(ct) = p.color_type {
-                        meta.technical.has_alpha = ct.contains("Alpha") || ct == "RGBA";
-                        meta.technical.color_space = Some(ct);
+                    meta.exr_attributes = exr.attributes;
+                }
+            } else if let Ok(bytes) = std::fs::read(path) {
+                if bytes.len() >= 8 && bytes[..8] == png::PNG_SIG {
+                    if let Some(p) = parse_png_bytes(&bytes) {
+                        meta.technical.width = p.width;
+                        meta.technical.height = p.height;
+                        if let Some(bd) = p.bit_depth {
+                            meta.technical.bit_depth = Some(format!("{bd}-bit"));
+                        }
+                        if let Some(ct) = p.color_type {
+                            meta.technical.has_alpha = ct.contains("Alpha") || ct == "RGBA";
+                            meta.technical.color_space = Some(ct);
+                        }
+                        meta.technical.color_chunks = p.color_chunks;
+                        meta.text_chunks = p.text_chunks;
+                        raw_xmp = p.xmp_xml;
+                        raw_exif = p.exif_raw;
+                        if let Some(c2) = p.c2pa_raw {
+                            has_c2pa_box = true;
+                            c2pa_blobs.push(c2);
+                        }
+                        if p.trailing_bytes > 0 {
+                            meta.structure_notes
+                                .push(format!("Appended trailing data after IEND: {} B", p.trailing_bytes));
+                        }
+                        meta.structure_notes.extend(p.chunk_summary);
                     }
-                    meta.technical.color_chunks = p.color_chunks;
-                    meta.text_chunks = p.text_chunks;
-                    raw_xmp = p.xmp_xml;
-                    raw_exif = p.exif_raw;
-                    if let Some(c2) = p.c2pa_raw {
-                        has_c2pa_box = true;
-                        c2pa_blobs.push(c2);
+                } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+                    if let Some(j) = parse_jpeg_bytes(&bytes) {
+                        meta.technical.width = j.width;
+                        meta.technical.height = j.height;
+                        if j.has_icc {
+                            meta.technical.color_chunks.push("ICC_PROFILE".to_string());
+                        }
+                        raw_xmp = j.xmp_xml;
+                        raw_exif = j.exif_raw;
+                        if let Some(c2) = j.c2pa_raw {
+                            has_c2pa_box = true;
+                            c2pa_blobs.push(c2);
+                        }
+                        if let Some(iptc) = j.iptc_raw {
+                            c2pa_blobs.push(iptc);
+                        }
+                        for (i, c) in j.comments.into_iter().enumerate() {
+                            let k = if i == 0 {
+                                "Comment".to_string()
+                            } else {
+                                format!("Comment #{i}")
+                            };
+                            meta.text_chunks.insert(k, c);
+                        }
+                        meta.structure_notes.extend(j.segments_summary);
                     }
-                    if p.trailing_bytes > 0 {
-                        meta.structure_notes
-                            .push(format!("Appended trailing data after IEND: {} B", p.trailing_bytes));
+                } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                    if let Some(w) = parse_webp_bytes(&bytes) {
+                        meta.technical.width = w.width;
+                        meta.technical.height = w.height;
+                        meta.technical.has_alpha = w.has_alpha;
+                        raw_xmp = w.xmp_xml;
+                        raw_exif = w.exif_raw;
+                        meta.structure_notes.extend(w.extra_chunks);
                     }
-                    meta.structure_notes.extend(p.chunk_summary);
+                } else if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+                    if let Some(g) = parse_gif_bytes(&bytes) {
+                        meta.technical.width = g.width;
+                        meta.technical.height = g.height;
+                        meta.technical.format = g.version;
+                        raw_xmp = g.xmp_xml;
+                        for (i, c) in g.comments.into_iter().enumerate() {
+                            meta.text_chunks.insert(format!("Comment #{i}"), c);
+                        }
+                    }
+                } else if bytes.len() >= 4 && &bytes[0..4] == b"8BPS" {
+                    if let Some(p) = parse_psd_bytes(&bytes) {
+                        meta.technical.width = p.width;
+                        meta.technical.height = p.height;
+                        meta.technical.bit_depth = p.bit_depth.map(|b| format!("{b}-bit"));
+                        meta.technical.color_space = p.color_mode;
+                        raw_xmp = p.xmp_xml;
+                        raw_exif = p.exif_raw;
+                        meta.psd_info = p.info;
+                    }
+                } else if bytes.len() >= 4
+                    && ((&bytes[0..4] == b"II*\0") || (&bytes[0..4] == b"MM\0*"))
+                {
+                    let mut ex = parse_exif_block(&bytes);
+                    if let Some(txmp) = ex.remove("_TiffXmp") {
+                        raw_xmp = Some(txmp);
+                    }
+                    if let Some(w) = ex.get("ImageWidth").and_then(|s| s.parse().ok()) {
+                        meta.technical.width = Some(w);
+                    }
+                    if let Some(h) = ex.get("ImageLength").and_then(|s| s.parse().ok()) {
+                        meta.technical.height = Some(h);
+                    }
+                    meta.exif = ex;
+                } else if ext == "svg" || bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
+                    if let Some(s) = parse_svg_bytes(&bytes) {
+                        meta.technical.width = s.width;
+                        meta.technical.height = s.height;
+                        raw_xmp = s.xmp_xml;
+                        if let Some(t) = s.title {
+                            meta.text_chunks.insert("SVG Title".to_string(), t);
+                        }
+                        if let Some(d) = s.desc {
+                            meta.text_chunks.insert("SVG Description".to_string(), d);
+                        }
+                    }
+                }
+            }
+
+            // Fast header-only dimension fallback for BMP, TGA, ICO, or any image missing dims
+            if meta.technical.width.is_none() || meta.technical.height.is_none() {
+                if let Ok(reader) = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()) {
+                    if let Ok((w, h)) = reader.into_dimensions() {
+                        meta.technical.width = Some(w);
+                        meta.technical.height = Some(h);
+                    }
                 }
             }
         }
-        "jpg" | "jpeg" => {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Some(j) = parse_jpeg_bytes(&bytes) {
-                    meta.technical.width = j.width;
-                    meta.technical.height = j.height;
-                    if j.has_icc {
-                        meta.technical.color_chunks.push("ICC_PROFILE".to_string());
-                    }
-                    raw_xmp = j.xmp_xml;
-                    raw_exif = j.exif_raw;
-                    if let Some(c2) = j.c2pa_raw {
-                        has_c2pa_box = true;
-                        c2pa_blobs.push(c2);
-                    }
-                    if let Some(iptc) = j.iptc_raw {
-                        c2pa_blobs.push(iptc);
-                    }
-                    for (i, c) in j.comments.into_iter().enumerate() {
-                        let k = if i == 0 {
-                            "Comment".to_string()
-                        } else {
-                            format!("Comment #{i}")
-                        };
-                        meta.text_chunks.insert(k, c);
-                    }
-                    meta.structure_notes.extend(j.segments_summary);
-                }
-            }
-        }
-        "webp" => {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Some(w) = parse_webp_bytes(&bytes) {
-                    meta.technical.width = w.width;
-                    meta.technical.height = w.height;
-                    meta.technical.has_alpha = w.has_alpha;
-                    raw_xmp = w.xmp_xml;
-                    raw_exif = w.exif_raw;
-                    meta.structure_notes.extend(w.extra_chunks);
-                }
-            }
-        }
-        "gif" => {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Some(g) = parse_gif_bytes(&bytes) {
-                    meta.technical.width = g.width;
-                    meta.technical.height = g.height;
-                    meta.technical.format = g.version;
-                    raw_xmp = g.xmp_xml;
-                    for (i, c) in g.comments.into_iter().enumerate() {
-                        meta.text_chunks.insert(format!("Comment #{i}"), c);
-                    }
-                }
-            }
-        }
-        "svg" => {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Some(s) = parse_svg_bytes(&bytes) {
-                    meta.technical.width = s.width;
-                    meta.technical.height = s.height;
-                    raw_xmp = s.xmp_xml;
-                    if let Some(t) = s.title {
-                        meta.text_chunks.insert("SVG Title".to_string(), t);
-                    }
-                    if let Some(d) = s.desc {
-                        meta.text_chunks.insert("SVG Description".to_string(), d);
-                    }
-                }
-            }
-        }
-        "psd" => {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Some(p) = parse_psd_bytes(&bytes) {
-                    meta.technical.width = p.width;
-                    meta.technical.height = p.height;
-                    meta.technical.bit_depth = p.bit_depth.map(|b| format!("{b}-bit"));
-                    meta.technical.color_space = p.color_mode;
-                    raw_xmp = p.xmp_xml;
-                    raw_exif = p.exif_raw;
-                    meta.psd_info = p.info;
-                }
-            }
-        }
-        "tif" | "tiff" => {
-            if let Ok(bytes) = std::fs::read(path) {
-                let mut ex = parse_exif_block(&bytes);
-                if let Some(txmp) = ex.remove("_TiffXmp") {
-                    raw_xmp = Some(txmp);
-                }
-                if let Some(w) = ex.get("ImageWidth").and_then(|s| s.parse().ok()) {
-                    meta.technical.width = Some(w);
-                }
-                if let Some(h) = ex.get("ImageLength").and_then(|s| s.parse().ok()) {
-                    meta.technical.height = Some(h);
-                }
-                meta.exif = ex;
-            }
-        }
-        "exr" => {
-            if let Some(exr) = parse_exr_file(path) {
-                meta.technical.width = exr.width;
-                meta.technical.height = exr.height;
-                meta.technical.has_alpha = exr.channels.iter().any(|c| c.starts_with("A "));
-                meta.technical.bit_depth = Some(if exr.channels.iter().any(|c| c.contains("FLOAT")) {
-                    "32-bit float".to_string()
-                } else {
-                    "16-bit half".to_string()
-                });
-                if let Some(comp) = exr.compression {
-                    meta.technical.video_codec = Some(format!("EXR {comp}"));
-                }
-                meta.exr_attributes = exr.attributes;
-            }
-        }
-        "glb" | "gltf" => {
+        MediaKind::Model3d => {
             if let Some(g) = parse_glb_or_gltf_file(path) {
                 meta.glb_summary = g.summary;
                 meta.glb_json = g.json_root;
             }
         }
-        "mp4" | "mov" | "m4v" => {
-            if let Some(mp4) = parse_mp4_file(path) {
-                raw_xmp = mp4.xmp_xml;
-                if !mp4.private_uuid_boxes.is_empty() || !mp4.c2pa_raw.is_empty() {
-                    has_c2pa_box = true;
-                    c2pa_blobs.push(mp4.c2pa_raw);
+        MediaKind::Video => {
+            if matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
+                if let Some(mp4) = parse_mp4_file(path) {
+                    raw_xmp = mp4.xmp_xml;
+                    if !mp4.private_uuid_boxes.is_empty() || !mp4.c2pa_raw.is_empty() {
+                        has_c2pa_box = true;
+                        c2pa_blobs.push(mp4.c2pa_raw);
+                    }
+                    if let Some(b) = mp4.major_brand {
+                        meta.structure_notes.push(format!("Brand: {b}"));
+                    }
+                    for u in mp4.private_uuid_boxes {
+                        meta.structure_notes.push(format!("Private box: {u}"));
+                    }
+                    meta.structure_notes.extend(mp4.box_summary);
                 }
-                if let Some(b) = mp4.major_brand {
-                    meta.structure_notes.push(format!("Brand: {b}"));
-                }
-                for u in mp4.private_uuid_boxes {
-                    meta.structure_notes.push(format!("Private box: {u}"));
-                }
-                meta.structure_notes.extend(mp4.box_summary);
-            }
-        }
-        "webm" | "mkv" => {
-            if matroska_has_alpha(path) {
+            } else if matches!(ext.as_str(), "webm" | "mkv") && matroska_has_alpha(path) {
                 meta.technical.has_alpha = true;
                 meta.structure_notes
                     .push("Matroska AlphaMode = 1 (transparency enabled)".to_string());
@@ -586,7 +663,7 @@ pub fn inspect_file_sync(path_str: &str, include_ffprobe: bool) -> Result<FullMe
     Ok(meta)
 }
 
-fn build_quick_badge(meta: &FullMetadata) -> QuickMetaBadge {
+fn build_quick_badge(meta: &FullMetadata, probed: bool) -> QuickMetaBadge {
     let has_any_meta = meta.ai.detected
         || meta.xmp.is_some()
         || !meta.exif.is_empty()
@@ -619,38 +696,103 @@ fn build_quick_badge(meta: &FullMetadata) -> QuickMetaBadge {
         None
     };
 
-    // Build compact lowercase search haystack for instant prompt/metadata search in left panel!
-    let mut parts: Vec<&str> = Vec::new();
+    // Build comprehensive lowercase search index across ALL embedded metadata (AI, XMP, EXIF, EXR, PSD, GLB, Container tags, C2PA, SynthID, captions)
+    let mut parts: Vec<String> = Vec::new();
     if let Some(ref s) = meta.ai.source {
-        parts.push(s);
+        parts.push(s.clone());
     }
     if let Some(ref s) = meta.ai.prompt {
-        parts.push(s);
+        parts.push(s.clone());
     }
     if let Some(ref s) = meta.ai.negative_prompt {
-        parts.push(s);
+        parts.push(s.clone());
     }
     if let Some(ref s) = meta.ai.model {
-        parts.push(s);
+        parts.push(s.clone());
+    }
+    if let Some(ref s) = meta.ai.model_version {
+        parts.push(s.clone());
+    }
+    if let Some(ref s) = meta.ai.digital_source_type {
+        parts.push(s.clone());
+    }
+    if let Some(ref s) = meta.ai.document_id {
+        parts.push(s.clone());
     }
     for l in &meta.ai.loras {
-        parts.push(l);
+        parts.push(l.clone());
     }
     for p in &meta.ai.params {
-        parts.push(&p.value);
+        parts.push(format!("{} {}", p.key, p.value));
     }
-    if let Some(ref cap) = meta.caption_sidecar {
-        parts.push(cap);
-    }
-    for v in meta.text_chunks.values() {
-        if v.len() < 4096 {
-            parts.push(v);
+    if let Some(ref xmp) = meta.xmp {
+        for (k, vals) in &xmp.properties {
+            let joined = vals.join(" ");
+            if joined.len() < 4096 {
+                parts.push(format!("{k} {joined}"));
+            }
         }
     }
-    let mut search_text = parts.join(" ").to_ascii_lowercase();
-    if search_text.len() > 4096 {
-        search_text.truncate(4096);
+    for (k, v) in &meta.exif {
+        if v.len() < 2048 {
+            parts.push(format!("{k} {v}"));
+        }
     }
+    for (k, v) in &meta.text_chunks {
+        if v.len() < 4096 {
+            parts.push(format!("{k} {v}"));
+        }
+    }
+    for (k, v) in &meta.container_tags {
+        if v.len() < 4096 {
+            parts.push(format!("{k} {v}"));
+        }
+    }
+    for (k, v) in &meta.exr_attributes {
+        if v.len() < 1024 {
+            parts.push(format!("{k} {v}"));
+        }
+    }
+    for (k, v) in &meta.psd_info {
+        parts.push(format!("{k} {v}"));
+    }
+    for (k, v) in &meta.glb_summary {
+        parts.push(format!("{k} {v}"));
+    }
+    if let Some(ref cap) = meta.caption_sidecar {
+        parts.push(cap.clone());
+    }
+    if meta.provenance.has_c2pa {
+        parts.push("c2pa".to_string());
+    }
+    if meta.provenance.declares_pixel_watermark {
+        parts.push("watermark".to_string());
+    }
+    for m in &meta.provenance.watermark_markers {
+        parts.push(m.clone());
+    }
+    for m in &meta.provenance.c2pa_summary {
+        parts.push(m.clone());
+    }
+    for m in &meta.provenance.provider_leaks {
+        parts.push(m.clone());
+    }
+
+    let mut search_text = parts.join(" ").to_lowercase();
+    truncate_utf8_safe(&mut search_text, 16384);
+
+    let meta_snippet = meta
+        .ai
+        .prompt
+        .as_deref()
+        .or(meta.caption_sidecar.as_deref())
+        .or(meta.ai.model.as_deref())
+        .map(|s| {
+            let mut sn = s.trim().replace(['\r', '\n'], " ");
+            truncate_utf8_safe(&mut sn, 180);
+            sn
+        })
+        .filter(|s| !s.is_empty());
 
     QuickMetaBadge {
         path: meta.path.clone(),
@@ -662,7 +804,9 @@ fn build_quick_badge(meta: &FullMetadata) -> QuickMetaBadge {
         duration_secs: meta.technical.duration_secs,
         width: meta.technical.width,
         height: meta.technical.height,
+        meta_snippet,
         search_text,
+        probed,
     }
 }
 
@@ -690,18 +834,69 @@ pub async fn inspect_file(
         g.insert(key.clone(), res.clone());
     }
     if let Ok(mut g) = cache.quick.lock() {
-        g.insert(key, build_quick_badge(&res));
+        g.insert(key, build_quick_badge(&res, true));
     }
     Ok(res)
 }
 
-/// Fast batch header scanner for thumbnails & instant prompt search across an open folder.
+/// Instant disk-cache hydration for an opened folder: validates every file against `(size, modified)` and prunes removed files.
+#[tauri::command]
+pub async fn load_folder_cache(
+    app: AppHandle,
+    folder_path: String,
+    files: Vec<FileSigInput>,
+    cache: State<'_, MetadataCacheState>,
+) -> Result<Vec<QuickMetaBadge>, String> {
+    let Some(cache_file) = folder_cache_file(&app, &folder_path) else {
+        return Ok(Vec::new());
+    };
+    let valid_hits: Vec<((String, u64, u64), QuickMetaBadge)> =
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut disk = read_disk_folder_cache(&cache_file);
+            if disk.entries.is_empty() {
+                return Vec::new();
+            }
+            let mut keep_paths = std::collections::HashSet::with_capacity(files.len());
+            let mut hits = Vec::new();
+            for f in files {
+                keep_paths.insert(f.path.clone());
+                if let Some(entry) = disk.entries.get(&f.path) {
+                    if entry.size == f.size && entry.modified == f.modified {
+                        hits.push(((f.path, f.modified, f.size), entry.badge.clone()));
+                    }
+                }
+            }
+            // Prune deleted files from disk cache if significant drift occurred
+            let before = disk.entries.len();
+            disk.entries.retain(|k, _| keep_paths.contains(k));
+            if disk.entries.len() + 20 < before {
+                write_disk_folder_cache(&cache_file, &disk);
+            }
+            hits
+        })
+        .await
+        .map_err(|e| format!("load_folder_cache failed: {e}"))?;
+
+    let mut out = Vec::with_capacity(valid_hits.len());
+    if let Ok(mut g) = cache.quick.lock() {
+        for (key, badge) in valid_hits {
+            g.insert(key, badge.clone());
+            out.push(badge);
+        }
+    }
+    Ok(out)
+}
+
+/// Fast batch header scanner for viewport-prioritized thumbnails & full metadata search, persisting valid results to disk cache.
 #[tauri::command]
 pub async fn scan_badges(
+    app: AppHandle,
     paths: Vec<String>,
+    folder_path: Option<String>,
     probe_videos: Option<bool>,
     cache: State<'_, MetadataCacheState>,
 ) -> Result<Vec<QuickMetaBadge>, String> {
+    let do_probe = probe_videos.unwrap_or(false);
     let mut out = Vec::with_capacity(paths.len());
     let mut to_scan = Vec::new();
 
@@ -710,32 +905,58 @@ pub async fn scan_badges(
         let key = (p.clone(), sig.0, sig.1);
         if let Ok(g) = cache.quick.lock() {
             if let Some(hit) = g.get(&key) {
-                out.push(hit.clone());
-                continue;
+                let ext = ext_lower(Path::new(&p));
+                let is_av = matches!(classify_ext(&ext), MediaKind::Video | MediaKind::Audio);
+                if !do_probe || !is_av || hit.probed {
+                    out.push(hit.clone());
+                    continue;
+                }
             }
         }
         to_scan.push((p, key));
     }
 
     if !to_scan.is_empty() {
-        let do_probe = probe_videos.unwrap_or(true);
+        let cache_file = folder_path
+            .as_deref()
+            .and_then(|fp| folder_cache_file(&app, fp));
+
         let computed: Vec<((String, u64, u64), QuickMetaBadge)> =
             tauri::async_runtime::spawn_blocking(move || {
-                to_scan
-                    .into_iter()
-                    .filter_map(|(p, key)| {
-                        let ext = ext_lower(Path::new(&p));
-                        let is_vid = matches!(classify_ext(&ext), MediaKind::Video | MediaKind::Audio);
-                        let meta = inspect_file_sync(&p, do_probe && is_vid).ok()?;
-                        Some((key, build_quick_badge(&meta)))
-                    })
-                    .collect()
+                let mut results = Vec::with_capacity(to_scan.len());
+                for (p, key) in to_scan {
+                    let ext = ext_lower(Path::new(&p));
+                    let is_av = matches!(classify_ext(&ext), MediaKind::Video | MediaKind::Audio);
+                    let run_probe = do_probe && is_av;
+                    if let Ok(meta) = inspect_file_sync(&p, run_probe) {
+                        results.push((key, build_quick_badge(&meta, run_probe || !is_av)));
+                    }
+                }
+                // Merge into persistent per-folder disk cache
+                if let Some(ref cf) = cache_file {
+                    if !results.is_empty() {
+                        let mut disk = read_disk_folder_cache(cf);
+                        disk.version = FOLDER_CACHE_VERSION;
+                        for ((path, modified, size), badge) in &results {
+                            disk.entries.insert(
+                                path.clone(),
+                                DiskCachedEntry {
+                                    size: *size,
+                                    modified: *modified,
+                                    badge: badge.clone(),
+                                },
+                            );
+                        }
+                        write_disk_folder_cache(cf, &disk);
+                    }
+                }
+                results
             })
             .await
             .map_err(|e| format!("scan_badges failed: {e}"))?;
 
         if let Ok(mut g) = cache.quick.lock() {
-            if g.len() > 4000 {
+            if g.len() > 8000 {
                 g.clear();
             }
             for (key, badge) in computed {

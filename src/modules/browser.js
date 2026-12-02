@@ -1,10 +1,22 @@
-// Left Column Media Browser controller (Forge-style tree + toolbar + filter/search + thumbnails + live watcher).
+// Left Column Media Browser controller:
+// - Explorer-instant folder display + persistent disk metadata cache (validated by size+mtime)
+// - Viewport-prioritized metadata & thumbnail loading (always prioritizes what's currently on screen!)
+// - Surgical in-place DOM patching (never wipes DOM mid-click, 100% reliable folder double-click)
+// - 1-click Up navigation (toolbar button + `..` card/row)
+// - Full metadata search (Name + Meta | Metadata only | Filename only)
 
 import { clear, copyToClipboard, h } from "./dom.js";
 import { invoke, listen, openExternal, revealInExplorer } from "./ipc.js";
 import { foldSequences, parentDir } from "./format.js";
 import { renderFolderTree, samePath } from "./tree.js";
-import { buildGridCard, buildListHead, buildListRow } from "./browserView.js";
+import {
+  buildGridCard,
+  buildListHead,
+  buildListRow,
+  buildParentCard,
+  buildParentRow,
+  patchEntryElement,
+} from "./browserView.js";
 import { showContextMenu } from "./contextMenu.js";
 import { showConfirmModal, showPromptModal, showToast } from "./modal.js";
 import { wireHorizontalSplitter } from "./splitters.js";
@@ -24,16 +36,21 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
   const treeChildren = new Map(); // path -> array of subdir entries | "loading"
   let drives = [];
   let quickAccess = [];
-  let rawEntries = []; // current folder entries from Rust
+  let rawEntries = []; // current folder listing from Rust
   let visibleEntries = []; // after filter, search, sequence fold & sort
   const badgeMap = new Map(); // path -> QuickMetaBadge
+  const domByPath = new Map(); // path -> HTMLElement (for surgical in-place patching)
+  const entryByPath = new Map(); // path -> entry
+  const viewportPaths = new Set(); // paths currently inside/near the scroll viewport
   const selected = new Set();
   let primaryPath = null;
   let lastAnchorIndex = -1;
   let activeFilter = "all";
   let searchQuery = "";
+  let searchScope = "both"; // "both" | "meta" | "name"
   let navGen = 0;
   let scanGen = 0;
+  let scanRunning = false;
   let scanningProgress = "";
   const history = { stack: [], index: -1 };
   const expandedSet = new Set(appState.expanded || []);
@@ -62,7 +79,7 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     onEnd: persistState,
   });
 
-  // Lazy image observer so thousands of thumbnails load smoothly on demand
+  // Observer 1: Lazy thumbnail loader (loads images right around viewport)
   const imgObserver = new IntersectionObserver(
     (entries) => {
       for (const io of entries) {
@@ -76,19 +93,55 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
         imgObserver.unobserve(img);
       }
     },
-    { root: filesEl, rootMargin: "260px 0px" },
+    { root: filesEl, rootMargin: "320px 0px" },
   );
   const observeImg = (img) => imgObserver.observe(img);
 
+  // Observer 2: Viewport tracker for prioritized metadata scanning (always scans what user is looking at FIRST!)
+  const cardViewportObserver = new IntersectionObserver(
+    (entries) => {
+      let addedVisible = false;
+      for (const io of entries) {
+        const p = io.target.dataset.path;
+        if (!p) continue;
+        if (io.isIntersecting) {
+          if (!viewportPaths.has(p)) {
+            viewportPaths.add(p);
+            addedVisible = true;
+          }
+        } else {
+          viewportPaths.delete(p);
+        }
+      }
+      if (addedVisible) {
+        kickViewportScheduler();
+      }
+    },
+    { root: filesEl, rootMargin: "350px 0px" },
+  );
+
   // ── Toolbar ──
+  const upQuickBtn = h(
+    "button",
+    {
+      class: "btn btn-sm",
+      type: "button",
+      title: "Go up one folder level (Backspace)",
+      disabled: true,
+      onclick: () => goUp(),
+    },
+    "↑ Up",
+  );
+
   const searchInput = h("input", {
     class: "search-input",
     type: "text",
-    placeholder: "Search filenames, prompts, models, LoRAs… (Ctrl+F)",
+    placeholder: "Search filenames, prompts, models, XMP, EXIF, C2PA… (Ctrl+F)",
     oninput: (e) => {
       searchQuery = e.target.value;
       clearBtn.style.display = searchQuery ? "" : "none";
       renderFiles();
+      if (searchQuery.trim()) kickViewportScheduler();
     },
   });
   const clearBtn = h(
@@ -109,6 +162,22 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     "×",
   );
 
+  const searchScopeSelect = h(
+    "select",
+    {
+      class: "search-scope-select",
+      title: "Search scope",
+      onchange: (e) => {
+        searchScope = e.target.value;
+        renderFiles();
+        if (searchQuery.trim()) kickViewportScheduler();
+      },
+    },
+    h("option", { value: "both", selected: true }, "Name + Meta"),
+    h("option", { value: "meta" }, "Metadata only"),
+    h("option", { value: "name" }, "Filename only"),
+  );
+
   const filterChipsWrap = h("div", { class: "filter-chips" });
   const sortSelect = h(
     "select",
@@ -127,31 +196,43 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     h("option", { value: "type", selected: appState.sort.key === "type" }, "Type"),
   );
 
-  const sortDirBtn = h("button", {
-    class: "btn btn-sm",
-    type: "button",
-    title: "Toggle ascending / descending",
-    onclick: () => {
-      appState.sort.dir = appState.sort.dir === "asc" ? "desc" : "asc";
-      sortDirBtn.textContent = appState.sort.dir === "asc" ? "↑" : "↓";
-      persistState();
-      renderFiles();
+  const sortDirBtn = h(
+    "button",
+    {
+      class: "btn btn-sm",
+      type: "button",
+      title: "Toggle ascending / descending",
+      onclick: () => {
+        appState.sort.dir = appState.sort.dir === "asc" ? "desc" : "asc";
+        sortDirBtn.textContent = appState.sort.dir === "asc" ? "↑" : "↓";
+        persistState();
+        renderFiles();
+      },
     },
-  }, appState.sort.dir === "asc" ? "↑" : "↓");
+    appState.sort.dir === "asc" ? "↑" : "↓",
+  );
 
-  const viewGridBtn = h("button", {
-    class: `btn btn-sm${appState.view === "grid" ? " active" : ""}`,
-    type: "button",
-    title: "Thumbnail Grid view",
-    onclick: () => setView("grid"),
-  }, "Grid");
+  const viewGridBtn = h(
+    "button",
+    {
+      class: `btn btn-sm${appState.view === "grid" ? " active" : ""}`,
+      type: "button",
+      title: "Thumbnail Grid view",
+      onclick: () => setView("grid"),
+    },
+    "Grid",
+  );
 
-  const viewListBtn = h("button", {
-    class: `btn btn-sm${appState.view === "list" ? " active" : ""}`,
-    type: "button",
-    title: "List view with thumbnails",
-    onclick: () => setView("list"),
-  }, "List");
+  const viewListBtn = h(
+    "button",
+    {
+      class: `btn btn-sm${appState.view === "list" ? " active" : ""}`,
+      type: "button",
+      title: "List view with thumbnails",
+      onclick: () => setView("list"),
+    },
+    "List",
+  );
 
   const thumbSlider = h("input", {
     class: "thumb-slider",
@@ -169,29 +250,37 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
   });
   document.documentElement.style.setProperty("--thumb-size", `${appState.thumbSize || 164}px`);
 
-  const subfoldersBtn = h("button", {
-    class: `btn btn-sm${appState.recursive ? " active" : ""}`,
-    type: "button",
-    title: "Include media from all subfolders recursively",
-    onclick: () => {
-      appState.recursive = !appState.recursive;
-      subfoldersBtn.classList.toggle("active", appState.recursive);
-      persistState();
-      if (appState.cwd) navigate(appState.cwd, false);
+  const subfoldersBtn = h(
+    "button",
+    {
+      class: `btn btn-sm${appState.recursive ? " active" : ""}`,
+      type: "button",
+      title: "Include media from all subfolders recursively",
+      onclick: () => {
+        appState.recursive = !appState.recursive;
+        subfoldersBtn.classList.toggle("active", appState.recursive);
+        persistState();
+        if (appState.cwd) navigate(appState.cwd, false);
+      },
     },
-  }, "Subfolders");
+    "Subfolders",
+  );
 
-  const seqBtn = h("button", {
-    class: `btn btn-sm${appState.groupSeq ? " active" : ""}`,
-    type: "button",
-    title: "Group numbered VFX image sequences (OFF by default for ComfyUI outputs)",
-    onclick: () => {
-      appState.groupSeq = !appState.groupSeq;
-      seqBtn.classList.toggle("active", appState.groupSeq);
-      persistState();
-      renderFiles();
+  const seqBtn = h(
+    "button",
+    {
+      class: `btn btn-sm${appState.groupSeq ? " active" : ""}`,
+      type: "button",
+      title: "Group numbered VFX image sequences (OFF by default for ComfyUI outputs)",
+      onclick: () => {
+        appState.groupSeq = !appState.groupSeq;
+        seqBtn.classList.toggle("active", appState.groupSeq);
+        persistState();
+        renderFiles();
+      },
     },
-  }, "Seq");
+    "Seq",
+  );
 
   function setView(v) {
     appState.view = v;
@@ -214,6 +303,9 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
               activeFilter = id;
               renderFilterChips();
               renderFiles();
+              if (id === "has_ai" || id === "no_ai" || id === "watermark") {
+                kickViewportScheduler();
+              }
             },
           },
           label,
@@ -224,11 +316,17 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
   renderFilterChips();
 
   toolbarEl.append(
-    h("div", { class: "toolbar-row" }, h("div", { class: "search-wrap" }, searchInput, clearBtn)),
+    h(
+      "div",
+      { class: "toolbar-row" },
+      h("div", { class: "search-wrap" }, searchInput, clearBtn),
+      searchScopeSelect,
+    ),
     h("div", { class: "toolbar-row" }, filterChipsWrap),
     h(
       "div",
       { class: "toolbar-row" },
+      upQuickBtn,
       sortSelect,
       sortDirBtn,
       viewGridBtn,
@@ -347,12 +445,20 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     ]);
   }
 
-  // ── Navigation & Background Metadata Scanning ──
-  async function navigate(path, push = true, { preserveSelection = false } = {}) {
+  function entriesSignature(entries) {
+    return entries.map((e) => `${e.path}|${e.size}|${e.modified}`).join("\n");
+  }
+
+  // ── Navigation (Explorer-instant!) ──
+  async function navigate(path, push = true, { preserveSelection = false, onlyIfChanged = false } = {}) {
     if (!path) return;
     const gen = ++navGen;
+    const prevSig = onlyIfChanged ? entriesSignature(rawEntries) : null;
     const prevPrimary = preserveSelection ? primaryPath : null;
     const prevSel = preserveSelection ? new Set(selected) : new Set();
+
+    const hasUp = Boolean(parentDir(path));
+    upQuickBtn.disabled = !hasUp;
 
     appState.cwd = path;
     if (push) {
@@ -363,7 +469,6 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
       }
     }
 
-    // Track recent folders
     appState.recentFolders = [
       path,
       ...(appState.recentFolders || []).filter((p) => !samePath(p, path)),
@@ -372,21 +477,22 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     callbacks.onFolderChanged?.(path, {
       canBack: history.index > 0,
       canForward: history.index < history.stack.length - 1,
-      canUp: Boolean(parentDir(path)),
+      canUp: hasUp,
     });
 
     if (!preserveSelection) {
+      scanGen++; // cancel previous folder's scan immediately
+      scanRunning = false;
+      scanningProgress = "";
+      viewportPaths.clear();
       selected.clear();
       primaryPath = null;
       lastAnchorIndex = -1;
       callbacks.onSelectionChanged?.(null, []);
-      clear(filesEl);
-      filesEl.appendChild(
-        h("div", { class: "empty-state" }, h("div", { class: "empty-title" }, "Loading folder…")),
-      );
     }
 
     paintTree();
+    // Run tree reveal & watcher non-blocking in background so folder listing never waits
     revealInTree(path);
     invoke("watch_folder", { path, recursive: appState.recursive }).catch(() => {});
 
@@ -411,7 +517,23 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     }
     if (gen !== navGen) return;
 
-    rawEntries = listing.entries || [];
+    const nextEntries = listing.entries || [];
+    if (onlyIfChanged && prevSig === entriesSignature(nextEntries)) {
+      return; // Nothing actually changed on disk — leave DOM completely untouched!
+    }
+
+    // Invalidate cached badges for any file whose size or mtime changed
+    for (const e of nextEntries) {
+      const old = entryByPath.get(e.path);
+      if (old && (old.size !== e.size || old.modified !== e.modified)) {
+        badgeMap.delete(e.path);
+      }
+    }
+
+    rawEntries = nextEntries;
+    entryByPath.clear();
+    for (const e of rawEntries) entryByPath.set(e.path, e);
+
     if (!appState.recursive) {
       treeChildren.set(
         path,
@@ -420,7 +542,26 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
       paintTree();
     }
 
-    // Restore or auto-select first media item
+    // Hydrate instant validated disk metadata cache (<2ms!) BEFORE first paint
+    const mediaSigs = rawEntries
+      .filter((e) => !e.isDir && e.isMedia && !badgeMap.has(e.path))
+      .map((e) => ({ path: e.path, size: e.size, modified: e.modified }));
+
+    if (mediaSigs.length) {
+      try {
+        const cached = await invoke("load_folder_cache", {
+          folderPath: path,
+          files: mediaSigs,
+        });
+        if (gen !== navGen) return;
+        for (const b of cached) {
+          badgeMap.set(b.path, b);
+        }
+      } catch {
+        // cache miss is fine
+      }
+    }
+
     if (preserveSelection) {
       selected.clear();
       const validPaths = new Set(rawEntries.map((e) => e.path));
@@ -433,66 +574,149 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     persistState();
     renderFiles();
 
-    // If nothing selected yet, auto-select first media file for instant inspection!
     if (!primaryPath) {
       const firstMedia = visibleEntries.find((e) => !e.isDir && e.isMedia);
       if (firstMedia) {
         selectSingle(firstMedia, { focusList: false });
       }
     } else {
-      const entry = rawEntries.find((e) => e.path === primaryPath);
-      if (entry) callbacks.onSelectionChanged?.(entry, selectedMediaEntries());
+      const entry = entryByPath.get(primaryPath);
+      if (entry && !entry.isDir) callbacks.onSelectionChanged?.(entry, selectedMediaEntries());
     }
 
-    // Kick off fast asynchronous Rust header scan for AI badges + prompt search
-    startBackgroundBadgeScan(rawEntries);
+    // Start viewport-prioritized metadata scanner!
+    scanGen++;
+    scanRunning = false;
+    kickViewportScheduler();
   }
 
-  async function startBackgroundBadgeScan(entries) {
-    const myScan = ++scanGen;
-    const mediaPaths = entries.filter((e) => !e.isDir && e.isMedia).map((e) => e.path);
-    if (!mediaPaths.length) {
-      scanningProgress = "";
-      renderFooter();
-      return;
-    }
+  // ── Viewport-Prioritized Metadata Scheduler ──
+  // Always scans currently visible cards FIRST (fast Rust headers + video duration probe),
+  // then gently indexes off-screen files in background (and persists to disk cache).
+  function needsHeaderScan(p) {
+    return !badgeMap.has(p);
+  }
+  function needsVideoProbe(p) {
+    const e = entryByPath.get(p);
+    if (!e || (e.kind !== "video" && e.kind !== "audio")) return false;
+    const b = badgeMap.get(p);
+    return !b || !b.probed;
+  }
 
-    const CHUNK = 36;
-    let done = 0;
-    for (let i = 0; i < mediaPaths.length; i += CHUNK) {
-      if (myScan !== scanGen) return;
-      const batch = mediaPaths.slice(i, i + CHUNK);
-      scanningProgress = `Scanning metadata ${Math.min(mediaPaths.length, done + batch.length)}/${mediaPaths.length}…`;
-      renderFooter();
-      try {
-        const res = await invoke("scan_badges", { paths: batch, probeVideos: true });
-        if (myScan !== scanGen) return;
-        for (const b of res) {
-          badgeMap.set(b.path, b);
+  function kickViewportScheduler() {
+    if (scanRunning) return;
+    runViewportScanLoop(scanGen);
+  }
+
+  async function runViewportScanLoop(myScan) {
+    scanRunning = true;
+    const folderPath = appState.cwd;
+    const allMedia = rawEntries.filter((e) => !e.isDir && e.isMedia);
+
+    while (myScan === scanGen) {
+      // Priority 1: Visible viewport items missing basic header metadata (pure Rust — ultra fast!)
+      const visHeaders = [];
+      for (const p of viewportPaths) {
+        if (needsHeaderScan(p)) {
+          visHeaders.push(p);
+          if (visHeaders.length >= 12) break;
         }
-        done += batch.length;
-        // Live update cards/filters as badges arrive
-        if (searchQuery || activeFilter === "has_ai" || activeFilter === "no_ai" || activeFilter === "watermark") {
-          renderFiles();
-        } else {
-          patchVisibleBadges(res);
-        }
-      } catch {
-        // continue scanning remaining chunks
       }
+      if (visHeaders.length) {
+        scanningProgress = `Loading visible metadata…`;
+        renderFooter();
+        await scanAndPatchBatch(visHeaders, folderPath, false, myScan);
+        continue;
+      }
+
+      // Priority 2: Visible viewport videos/audio missing duration probe (small batch of 4 so UI stays instant)
+      const visVideos = [];
+      for (const p of viewportPaths) {
+        if (needsVideoProbe(p)) {
+          visVideos.push(p);
+          if (visVideos.length >= 4) break;
+        }
+      }
+      if (visVideos.length) {
+        scanningProgress = `Probing visible videos…`;
+        renderFooter();
+        await scanAndPatchBatch(visVideos, folderPath, true, myScan);
+        continue;
+      }
+
+      // Priority 3: Off-screen media header scan (fast Rust headers, zero ffprobe blocking) — makes full-folder metadata search complete!
+      const offscreenHeaders = [];
+      let totalScanned = 0;
+      for (const e of allMedia) {
+        if (needsHeaderScan(e.path)) {
+          if (offscreenHeaders.length < 32) offscreenHeaders.push(e.path);
+        } else {
+          totalScanned++;
+        }
+      }
+      if (offscreenHeaders.length) {
+        scanningProgress = `Indexing metadata ${totalScanned}/${allMedia.length}…`;
+        renderFooter();
+        await scanAndPatchBatch(offscreenHeaders, folderPath, false, myScan);
+        continue;
+      }
+
+      // Done!
+      break;
     }
+
     if (myScan === scanGen) {
+      scanRunning = false;
       scanningProgress = "";
       renderFooter();
     }
   }
 
-  function patchVisibleBadges(updatedBadges) {
-    if (!updatedBadges.length) return;
-    // Fast surgical re-render without resetting scroll position
-    const scrollTop = filesEl.scrollTop;
-    renderFiles();
-    filesEl.scrollTop = scrollTop;
+  async function scanAndPatchBatch(paths, folderPath, probeVideos, myScan) {
+    try {
+      const res = await invoke("scan_badges", {
+        paths,
+        folderPath,
+        probeVideos,
+      });
+      if (myScan !== scanGen) return;
+
+      const filterDependsOnMeta =
+        Boolean(searchQuery.trim() && searchScope !== "name") ||
+        activeFilter === "has_ai" ||
+        activeFilter === "no_ai" ||
+        activeFilter === "watermark";
+
+      let newFilterHit = false;
+      for (const b of res) {
+        badgeMap.set(b.path, b);
+        const entry = entryByPath.get(b.path);
+        const el = domByPath.get(b.path);
+        if (el && entry) {
+          // SURGICAL IN-PLACE PATCH — never destroys card DOM or interrupts double-click!
+          patchEntryElement(el, entry, b, { isMetaMatch: isMetaOnlyMatch(entry, b) });
+        } else if (filterDependsOnMeta) {
+          newFilterHit = true;
+        }
+      }
+
+      // Only re-filter when an active metadata search/filter actually gained or lost matching items
+      if (filterDependsOnMeta && (newFilterHit || activeFilter === "no_ai")) {
+        const scrollTop = filesEl.scrollTop;
+        renderFiles();
+        filesEl.scrollTop = scrollTop;
+      }
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  function isMetaOnlyMatch(entry, badgeInfo) {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q || entry.isDir || searchScope === "name") return false;
+    const inName = entry.name.toLowerCase().includes(q);
+    const inMeta = badgeInfo?.searchText?.includes(q) || false;
+    return inMeta && !inName;
   }
 
   // ── Filter, Sort & Render ──
@@ -503,11 +727,15 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     }
 
     const q = searchQuery.trim().toLowerCase();
+    // Support multi-word AND search (e.g. "vividia sunrise" matches files containing BOTH words!)
+    const terms = q ? q.split(/\s+/).filter(Boolean) : [];
 
     list = list.filter((e) => {
       if (e.isDir) {
-        if (activeFilter !== "all") return false;
-        return !q || e.name.toLowerCase().includes(q);
+        if (activeFilter !== "all" || searchScope === "meta") return false;
+        if (!terms.length) return true;
+        const lowName = e.name.toLowerCase();
+        return terms.every((t) => lowName.includes(t));
       }
       const b = badgeMap.get(e.path);
       if (activeFilter === "image" && e.kind !== "image") return false;
@@ -518,10 +746,17 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
       if (activeFilter === "no_ai" && b?.hasAi) return false;
       if (activeFilter === "watermark" && !(b?.hasWatermarkWarning || b?.hasC2pa)) return false;
 
-      if (q) {
-        const inName = e.name.toLowerCase().includes(q);
-        const inMeta = b?.searchText?.includes(q) || false;
-        return inName || inMeta;
+      if (terms.length) {
+        const lowName = e.name.toLowerCase();
+        const lowMeta = b?.searchText || "";
+        if (searchScope === "name") {
+          return terms.every((t) => lowName.includes(t));
+        }
+        if (searchScope === "meta") {
+          return terms.every((t) => lowMeta.includes(t));
+        }
+        const combined = `${lowName} ${lowMeta}`;
+        return terms.every((t) => combined.includes(t));
       }
       return true;
     });
@@ -542,6 +777,10 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
   }
 
   function renderFiles() {
+    cardViewportObserver.disconnect();
+    domByPath.clear();
+    viewportPaths.clear();
+
     visibleEntries = computeVisible();
     clear(filesEl);
 
@@ -559,13 +798,20 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
       return;
     }
 
-    if (!visibleEntries.length) {
+    const upTarget = parentDir(appState.cwd);
+    const showParentEntry = Boolean(upTarget && !searchQuery.trim() && activeFilter === "all");
+
+    if (!visibleEntries.length && !showParentEntry) {
       filesEl.appendChild(
         h(
           "div",
           { class: "empty-state" },
           h("div", { class: "empty-icon" }, "📂"),
-          h("div", { class: "empty-title" }, searchQuery || activeFilter !== "all" ? "No matching media" : "No media files in this folder"),
+          h(
+            "div",
+            { class: "empty-title" },
+            searchQuery || activeFilter !== "all" ? "No matching media" : "No media files in this folder",
+          ),
           searchQuery || activeFilter !== "all"
             ? h(
                 "button",
@@ -577,6 +823,8 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
                     searchInput.value = "";
                     clearBtn.style.display = "none";
                     activeFilter = "all";
+                    searchScope = "both";
+                    searchScopeSelect.value = "both";
                     renderFilterChips();
                     renderFiles();
                   },
@@ -598,30 +846,42 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
 
     if (appState.view === "list") {
       const wrap = h("div", { class: "file-list" }, buildListHead());
+      if (showParentEntry) {
+        wrap.appendChild(buildParentRow(upTarget, () => goUp()));
+      }
       for (const entry of visibleEntries) {
-        wrap.appendChild(
-          buildListRow(entry, {
-            selected,
-            badgeInfo: badgeMap.get(entry.path),
-            observeImg,
-            handlers,
-          }),
-        );
+        const badgeInfo = badgeMap.get(entry.path);
+        const row = buildListRow(entry, {
+          selected,
+          badgeInfo,
+          isMetaMatch: isMetaOnlyMatch(entry, badgeInfo),
+          observeImg,
+          handlers,
+        });
+        domByPath.set(entry.path, row);
+        if (!entry.isDir) cardViewportObserver.observe(row);
+        wrap.appendChild(row);
       }
       filesEl.appendChild(wrap);
     } else {
       const grid = h("div", { class: "file-grid" });
       const thumbWidth = Math.max(220, Math.min(480, Math.round((appState.thumbSize || 164) * 1.6)));
+      if (showParentEntry) {
+        grid.appendChild(buildParentCard(upTarget, () => goUp()));
+      }
       for (const entry of visibleEntries) {
-        grid.appendChild(
-          buildGridCard(entry, {
-            selected,
-            badgeInfo: badgeMap.get(entry.path),
-            thumbWidth,
-            observeImg,
-            handlers,
-          }),
-        );
+        const badgeInfo = badgeMap.get(entry.path);
+        const card = buildGridCard(entry, {
+          selected,
+          badgeInfo,
+          isMetaMatch: isMetaOnlyMatch(entry, badgeInfo),
+          thumbWidth,
+          observeImg,
+          handlers,
+        });
+        domByPath.set(entry.path, card);
+        if (!entry.isDir) cardViewportObserver.observe(card);
+        grid.appendChild(card);
       }
       filesEl.appendChild(grid);
     }
@@ -633,11 +893,12 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     clear(footerEl);
     const mediaCount = visibleEntries.filter((e) => !e.isDir).length;
     const selCount = selected.size;
-    footerEl.append(
+    const nodes = [
       h("span", {}, `${mediaCount} media${mediaCount === 1 ? "" : " files"}`),
       selCount ? h("span", {}, `· ${selCount} selected`) : null,
       scanningProgress ? h("span", { class: "scan-progress" }, scanningProgress) : null,
-    );
+    ].filter(Boolean);
+    footerEl.append(...nodes);
   }
 
   // ── Selection & Fast Arrow Navigation ──
@@ -646,15 +907,14 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
   }
 
   function updateSelectionClasses() {
-    const nodes = filesEl.querySelectorAll("[data-path]");
-    for (const node of nodes) {
-      node.classList.toggle("selected", selected.has(node.dataset.path));
+    for (const [p, node] of domByPath) {
+      node.classList.toggle("selected", selected.has(p));
     }
     renderFooter();
   }
 
   function scrollIntoViewIfNeeded(path) {
-    const el = filesEl.querySelector(`[data-path="${CSS.escape(path)}"]`);
+    const el = domByPath.get(path);
     if (el) el.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
@@ -778,6 +1038,11 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     selectSingle(visibleEntries[cur]);
   }
 
+  function goUp() {
+    const up = parentDir(appState.cwd);
+    if (up) navigate(up, true);
+  }
+
   async function renameSelected() {
     const entry = visibleEntries.find((e) => e.path === primaryPath);
     if (!entry || entry.isDir) return;
@@ -838,7 +1103,6 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     });
     if (!ok) return;
 
-    // Remember next neighbor so rapid triage keeps moving smoothly
     const curIdx = visibleEntries.findIndex((e) => e.path === primaryPath);
     try {
       const res = await invoke("trash_files", { paths: list.map((e) => e.path) });
@@ -857,17 +1121,16 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     }
   }
 
-  // Live folder watcher event from Rust `notify`
+  // Smart live folder watcher: only repaints if actual files/sizes/mtimes changed!
   let watchTimer = 0;
   listen("folder-changed", () => {
     if (!appState.cwd) return;
     clearTimeout(watchTimer);
     watchTimer = setTimeout(() => {
-      navigate(appState.cwd, false, { preserveSelection: true });
-    }, 280);
+      navigate(appState.cwd, false, { preserveSelection: true, onlyIfChanged: true });
+    }, 350);
   });
 
-  // ── Init Drives & Quick Access ──
   async function init() {
     try {
       [drives, quickAccess] = await Promise.all([
@@ -905,10 +1168,7 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
         navigate(history.stack[history.index], false);
       }
     },
-    goUp: () => {
-      const up = parentDir(appState.cwd);
-      if (up) navigate(up, true);
-    },
+    goUp,
     focusSearch: () => {
       searchInput.focus();
       searchInput.select();

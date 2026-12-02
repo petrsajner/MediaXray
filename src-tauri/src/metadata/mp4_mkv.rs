@@ -237,12 +237,13 @@ fn ebml_vint(bytes: &[u8], at: usize, is_id: bool) -> Option<(u64, usize, bool)>
     if len > 8 || at + len > bytes.len() {
         return None;
     }
+    let mask = if len >= 8 { 0u8 } else { 0xFFu8 >> len };
     let mut val = if is_id {
         first as u64
     } else {
-        (first & (0xFF >> len)) as u64
+        (first & mask) as u64
     };
-    let mut unknown = !is_id && val == (0xFF >> len) as u64;
+    let mut unknown = !is_id && val == mask as u64;
     for i in 1..len {
         let b = bytes[at + i];
         val = (val << 8) | (b as u64);

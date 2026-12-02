@@ -19,7 +19,6 @@ fn find_binary(name: &str) -> Option<PathBuf> {
         name.to_string()
     };
 
-    // 1. Next to our executable (for bundled/portable deployments)
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {
             let candidate = dir.join(&exe_name);
@@ -29,7 +28,6 @@ fn find_binary(name: &str) -> Option<PathBuf> {
         }
     }
 
-    // 2. PATH lookup
     if let Ok(path_var) = std::env::var("PATH") {
         for part in std::env::split_paths(&path_var) {
             let cand = part.join(&exe_name);
@@ -39,7 +37,6 @@ fn find_binary(name: &str) -> Option<PathBuf> {
         }
     }
 
-    // 3. Common Windows FFmpeg install folders
     #[cfg(windows)]
     {
         for dir in [
@@ -134,7 +131,8 @@ pub fn ffprobe_duration(path: &Path) -> Option<f64> {
     s.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
 }
 
-/// Extract a single frame (or decode pro image like EXR/DPX/PSD/HEIC/AVIF/JXL) as JPEG bytes via FFmpeg.
+/// Extract a single frame (or decode any pro/AI image format: EXR, DPX, PSD, TIFF, HEIC, AVIF, JXL, WebP, ProRes, etc.)
+/// as clean full-range JPEG bytes via FFmpeg.
 pub fn extract_jpeg_frame(
     path: &Path,
     seek_secs: Option<f64>,
@@ -145,7 +143,7 @@ pub fn extract_jpeg_frame(
     let mut cmd = hidden_command(bin);
     cmd.args(["-hide_banner", "-loglevel", "error"]);
     if is_exr_hdr {
-        // Apply sRGB gamma transfer for scene-linear EXR so HDR renders look proper instead of dark!
+        // Apply sRGB gamma transfer for scene-linear EXR so HDR renders display cleanly instead of dark
         cmd.args(["-apply_trc", "iec61966_2_1"]);
     }
     if let Some(t) = seek_secs {
@@ -154,14 +152,19 @@ pub fn extract_jpeg_frame(
         }
     }
     cmd.arg("-i").arg(path);
+    // Explicitly convert to yuvj420p so 10/12/16-bit, float32 EXR, ProRes 4444, RGBA, CMYK, and odd dimensions all encode reliably to MJPEG
     let vf = format!(
-        "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2"
+        "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease,format=yuvj420p"
     );
     cmd.args([
+        "-map",
+        "0:v:0",
         "-frames:v",
         "1",
         "-vf",
         &vf,
+        "-strict",
+        "-1",
         "-q:v",
         "4",
         "-f",
@@ -176,7 +179,6 @@ pub fn extract_jpeg_frame(
         .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
 
     if !out.status.success() || out.stdout.is_empty() {
-        // Retry once without -ss (in case seek overshot short clip) or without apply_trc
         if seek_secs.unwrap_or(0.0) > 0.01 || is_exr_hdr {
             return extract_jpeg_frame(path, None, max_dim, false);
         }

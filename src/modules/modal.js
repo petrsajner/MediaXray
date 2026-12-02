@@ -106,7 +106,7 @@ export function showPromptModal({ title, label, initialValue = "", confirmLabel 
   });
 }
 
-export function showShortcutsModal() {
+export function showShortcutsModal(appInfo = { version: "0.2.0", copyright: "© 2026 Petr Sajner" }) {
   const root = document.getElementById("modal-root");
   clear(root);
   const close = () => {
@@ -122,8 +122,9 @@ export function showShortcutsModal() {
     ["↑ / ↓ / ← / →", "Navigate media thumbnails rapidly"],
     ["Space", "Play / pause selected video or audio"],
     ["Enter / Double-click", "Open folder or Fullscreen Lightbox"],
+    ["Backspace", "Go up one folder level"],
     ["Ctrl + C", "Copy prompt (when no text is highlighted)"],
-    ["Ctrl + F", "Focus search (filenames & prompts)"],
+    ["Ctrl + F", "Focus search (filenames & metadata)"],
     ["F2", "Rename selected file"],
     ["Delete", "Move selected file(s) to Windows Recycle Bin"],
     ["Ctrl + A", "Select all visible media in folder"],
@@ -142,8 +143,18 @@ export function showShortcutsModal() {
   const card = h(
     "div",
     { class: "modal-card", onclick: (e) => e.stopPropagation() },
-    h("div", { class: "modal-head" }, "Keyboard Shortcuts"),
-    h("div", { class: "modal-body" }, table),
+    h("div", { class: "modal-head" }, `MediaXray v${appInfo.version} — Shortcuts & About`),
+    h(
+      "div",
+      { class: "modal-body" },
+      table,
+      h(
+        "div",
+        { class: "modal-about" },
+        h("span", {}, `Version ${appInfo.version}`),
+        h("span", {}, appInfo.copyright),
+      ),
+    ),
     h(
       "div",
       { class: "modal-foot" },

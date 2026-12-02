@@ -50,9 +50,12 @@ export async function openExternal(path) {
 }
 
 export function mediaUrl(endpoint, params) {
-  const q = new URLSearchParams();
+  // Use RFC 3986 encodeURIComponent (%20 for spaces, %2B for +, %23 for #, UTF-8 diacritics safe)
+  const pairs = [];
   for (const [k, v] of Object.entries(params)) {
-    if (v !== undefined && v !== null) q.set(k, String(v));
+    if (v !== undefined && v !== null) {
+      pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`);
+    }
   }
-  return `${protocolBase}/${endpoint}?${q.toString()}`;
+  return `${protocolBase}/${endpoint}?${pairs.join("&")}`;
 }

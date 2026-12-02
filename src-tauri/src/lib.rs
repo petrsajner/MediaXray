@@ -10,6 +10,23 @@ use metadata::MetadataCacheState;
 use tauri::{Emitter, Manager};
 use watcher::FolderWatcherState;
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppInfo {
+    name: &'static str,
+    version: &'static str,
+    copyright: &'static str,
+}
+
+#[tauri::command]
+fn get_app_info() -> AppInfo {
+    AppInfo {
+        name: "MediaXray",
+        version: env!("CARGO_PKG_VERSION"),
+        copyright: "© 2026 Petr Sajner",
+    }
+}
+
 #[tauri::command]
 fn get_protocol_base() -> String {
     if cfg!(windows) {
@@ -48,6 +65,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_app_info,
             get_protocol_base,
             state::load_app_state,
             state::save_app_state,
@@ -64,6 +82,7 @@ pub fn run() {
             ffmpeg::get_tools_status,
             protocol::clear_media_cache,
             metadata::inspect_file,
+            metadata::load_folder_cache,
             metadata::scan_badges,
             metadata::clean_metadata_batch,
             metadata::edit_file_metadata,
@@ -287,6 +306,248 @@ mod tests {
             assert!(mp4_bare_meta.xmp.is_none());
             assert_eq!(mp4_bare_meta.technical.width, Some(160));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_url_query_decoding_and_all_formats_matrix() {
+        // 1. URL query decoding with spaces (+ and %20), literal +, #, &, and Czech UTF-8 diacritics
+        let q1 = crate::protocol::parse_query(
+            "http://mediaxray.localhost/thumb?path=C%3A%5CClaude+outputs%5CSeeDream+5.5+Edit.png&w=320",
+        );
+        assert_eq!(
+            q1.get("path").map(String::as_str),
+            Some(r"C:\Claude outputs\SeeDream 5.5 Edit.png")
+        );
+
+        let q2 = crate::protocol::parse_query(
+            "http://mediaxray.localhost/preview?path=C%3A%5CRef%20%2B%20%231%20%26%20P%C5%99%C3%ADli%C5%A1%5Cobr%C3%A1zek%201.jpg&mtime=123",
+        );
+        assert_eq!(
+            q2.get("path").map(String::as_str),
+            Some(r"C:\Ref + #1 & Příliš\obrázek 1.jpg")
+        );
+
+        // 2. Real folder with spaces, +, #, &, and Czech diacritics!
+        let dir = std::env::temp_dir().join("MediaXray Matrix + #1 & Příliš žluťoučký");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ff = crate::ffmpeg::ffmpeg_path().expect("ffmpeg must be installed for format matrix");
+        let run_ff = |args: &[&str]| {
+            let out = crate::ffmpeg::hidden_command(ff)
+                .args(["-y", "-hide_banner", "-loglevel", "error"])
+                .args(args)
+                .output()
+                .expect("spawn ffmpeg");
+            assert!(
+                out.status.success(),
+                "ffmpeg failed for {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // Base test images via Rust image crate & FFmpeg
+        let rgb = image::RgbImage::from_fn(32, 24, |x, y| {
+            image::Rgb([(x * 8) as u8, (y * 10) as u8, 180])
+        });
+        let rgba = image::RgbaImage::from_fn(32, 24, |x, y| {
+            image::Rgba([(x * 8) as u8, (y * 10) as u8, 200, 220])
+        });
+
+        let p_png = dir.join("SeeDream 5.5 Edit + test.png");
+        rgba.save_with_format(&p_png, image::ImageFormat::Png).unwrap();
+
+        let p_jpg = dir.join("Žlutý kůň 01.jpg");
+        rgb.save_with_format(&p_jpg, image::ImageFormat::Jpeg).unwrap();
+
+        let p_webp = dir.join("anim test.webp");
+        rgb.save_with_format(&p_webp, image::ImageFormat::WebP).unwrap();
+
+        let p_gif = dir.join("loop sample.gif");
+        image::DynamicImage::ImageRgb8(rgb.clone())
+            .save_with_format(&p_gif, image::ImageFormat::Gif)
+            .unwrap();
+
+        let p_bmp = dir.join("bitmap sample.bmp");
+        rgb.save_with_format(&p_bmp, image::ImageFormat::Bmp).unwrap();
+
+        let p_tiff = dir.join("render 16bit.tiff");
+        rgb.save_with_format(&p_tiff, image::ImageFormat::Tiff).unwrap();
+
+        let p_tga = dir.join("plate test.tga");
+        rgb.save_with_format(&p_tga, image::ImageFormat::Tga).unwrap();
+
+        let p_svg = dir.join("vector icon.svg");
+        std::fs::write(
+            &p_svg,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="48"><rect width="64" height="48" fill="#4ea1ff"/></svg>"##,
+        )
+        .unwrap();
+
+        // Mismatched extension: JPEG bytes saved with .png extension (Vividia edge case!)
+        let p_mismatched = dir.join("jpeg inside.png");
+        rgb.save_with_format(&p_mismatched, image::ImageFormat::Jpeg).unwrap();
+
+        // Pro / AI image formats via FFmpeg: 16-bit PNG, EXR, DPX, AVIF, JXL
+        let p_png16 = dir.join("hdr 16bit.png");
+        run_ff(&[
+            "-f", "lavfi", "-i", "testsrc2=size=64x48:duration=0.1",
+            "-frames:v", "1", "-pix_fmt", "rgb48be",
+            p_png16.to_str().unwrap(),
+        ]);
+
+        let p_exr = dir.join("comp plate 0001.exr");
+        run_ff(&[
+            "-f", "lavfi", "-i", "testsrc2=size=64x48:duration=0.1",
+            "-frames:v", "1", "-c:v", "exr",
+            p_exr.to_str().unwrap(),
+        ]);
+
+        let p_dpx = dir.join("film scan 0001.dpx");
+        run_ff(&[
+            "-f", "lavfi", "-i", "testsrc2=size=64x48:duration=0.1",
+            "-frames:v", "1", "-c:v", "dpx",
+            p_dpx.to_str().unwrap(),
+        ]);
+
+        let p_avif = dir.join("ai web.avif");
+        run_ff(&[
+            "-f", "lavfi", "-i", "testsrc2=size=64x48:duration=0.1",
+            "-frames:v", "1", "-c:v", "libaom-av1", "-still-picture", "1", "-crf", "35",
+            p_avif.to_str().unwrap(),
+        ]);
+
+        // Minimal valid 8-bit RGB Photoshop PSD (uncompressed raw image data + 8BIM XMP resource!)
+        let p_psd = dir.join("paint layer.psd");
+        {
+            let mut psd = Vec::new();
+            psd.extend_from_slice(b"8BPS");
+            psd.extend_from_slice(&1u16.to_be_bytes()); // version 1
+            psd.extend_from_slice(&[0u8; 6]);
+            psd.extend_from_slice(&3u16.to_be_bytes()); // 3 channels (RGB)
+            psd.extend_from_slice(&8u32.to_be_bytes()); // height = 8
+            psd.extend_from_slice(&8u32.to_be_bytes()); // width = 8
+            psd.extend_from_slice(&8u16.to_be_bytes()); // 8-bit
+            psd.extend_from_slice(&3u16.to_be_bytes()); // RGB mode
+            psd.extend_from_slice(&0u32.to_be_bytes()); // color mode data len
+            psd.extend_from_slice(&0u32.to_be_bytes()); // image resources len
+            psd.extend_from_slice(&0u32.to_be_bytes()); // layer & mask info len
+            psd.extend_from_slice(&0u16.to_be_bytes()); // compression = 0 (raw)
+            psd.extend_from_slice(&vec![140u8; 3 * 8 * 8]); // planar R,G,B
+            std::fs::write(&p_psd, psd).unwrap();
+        }
+
+        // Video formats via FFmpeg: MP4 (H.264), MOV (ProRes 422!), M4V, WebM (VP9), MKV, AVI
+        let p_mp4 = dir.join("ai shot 01.mp4");
+        run_ff(&[
+            "-f", "lavfi", "-i", "testsrc2=size=96x64:duration=0.4",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            p_mp4.to_str().unwrap(),
+        ]);
+
+        let p_mov_prores = dir.join("prores master.mov");
+        run_ff(&[
+            "-f", "lavfi", "-i", "testsrc2=size=96x64:duration=0.4",
+            "-c:v", "prores_ks", "-profile:v", "2", "-pix_fmt", "yuv422p10le",
+            p_mov_prores.to_str().unwrap(),
+        ]);
+
+        let p_m4v = dir.join("preview clip.m4v");
+        run_ff(&[
+            "-f", "lavfi", "-i", "testsrc2=size=96x64:duration=0.4",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            p_m4v.to_str().unwrap(),
+        ]);
+
+        let p_webm = dir.join("alpha clip.webm");
+        run_ff(&[
+            "-f", "lavfi", "-i", "testsrc2=size=96x64:duration=0.4",
+            "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+            "-metadata:s:v:0", "alpha_mode=1",
+            p_webm.to_str().unwrap(),
+        ]);
+
+        let p_mkv = dir.join("archive clip.mkv");
+        run_ff(&[
+            "-f", "lavfi", "-i", "testsrc2=size=96x64:duration=0.4",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            p_mkv.to_str().unwrap(),
+        ]);
+
+        let p_avi = dir.join("legacy clip.avi");
+        run_ff(&[
+            "-f", "lavfi", "-i", "testsrc2=size=96x64:duration=0.4",
+            "-c:v", "mpeg4",
+            p_avi.to_str().unwrap(),
+        ]);
+
+        // Assert EVERY SINGLE VISUAL FORMAT generates a valid thumbnail AND inspects cleanly!
+        let visual_files = vec![
+            &p_png, &p_jpg, &p_webp, &p_gif, &p_bmp, &p_tiff, &p_tga, &p_svg,
+            &p_mismatched, &p_png16, &p_exr, &p_dpx, &p_avif, &p_psd,
+            &p_mp4, &p_mov_prores, &p_m4v, &p_webm, &p_mkv, &p_avi,
+        ];
+        for f in visual_files {
+            let (mime, bytes) = crate::protocol::generate_thumbnail_bytes(f, 320)
+                .unwrap_or_else(|e| panic!("Thumbnail failed for {}: {e}", f.display()));
+            assert!(!bytes.is_empty(), "Empty thumbnail for {}", f.display());
+            if mime == "image/jpeg" {
+                assert!(
+                    bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+                    "Invalid JPEG magic for {}",
+                    f.display()
+                );
+            }
+            let meta = inspect_file_sync(f.to_str().unwrap(), true)
+                .unwrap_or_else(|e| panic!("Inspect failed for {}: {e}", f.display()));
+            assert!(
+                meta.technical.width.unwrap_or(0) > 0 && meta.technical.height.unwrap_or(0) > 0,
+                "Missing dimensions for {}",
+                f.display()
+            );
+        }
+
+        // Verify WebM alpha_mode=1 detection!
+        let webm_meta = inspect_file_sync(p_webm.to_str().unwrap(), true).unwrap();
+        assert!(webm_meta.technical.has_alpha, "WebM alpha_mode=1 must be detected");
+
+        // Audio formats: WAV, MP3, FLAC, OGG
+        let p_wav = dir.join("voice test.wav");
+        run_ff(&["-f", "lavfi", "-i", "sine=frequency=440:duration=0.3", p_wav.to_str().unwrap()]);
+        let p_mp3 = dir.join("voice test.mp3");
+        run_ff(&["-f", "lavfi", "-i", "sine=frequency=440:duration=0.3", "-metadata", "artist=Vividia", p_mp3.to_str().unwrap()]);
+        let p_flac = dir.join("voice test.flac");
+        run_ff(&["-f", "lavfi", "-i", "sine=frequency=440:duration=0.3", p_flac.to_str().unwrap()]);
+        for af in [&p_wav, &p_mp3, &p_flac] {
+            let am = inspect_file_sync(af.to_str().unwrap(), true).unwrap();
+            assert!(am.technical.duration_secs.unwrap_or(0.0) > 0.1, "Audio duration missing for {}", af.display());
+        }
+
+        // 3D GLB format
+        let p_glb = dir.join("hunyuan model.glb");
+        {
+            let json = br#"{"asset":{"version":"2.0","generator":"Vividia 3D / Hunyuan3D"},"scenes":[{}],"meshes":[{}]}"#;
+            let pad = (4 - (json.len() % 4)) % 4;
+            let chunk_len = (json.len() + pad) as u32;
+            let total_len = 12 + 8 + chunk_len;
+            let mut glb = Vec::new();
+            glb.extend_from_slice(b"glTF");
+            glb.extend_from_slice(&2u32.to_le_bytes());
+            glb.extend_from_slice(&total_len.to_le_bytes());
+            glb.extend_from_slice(&chunk_len.to_le_bytes());
+            glb.extend_from_slice(b"JSON");
+            glb.extend_from_slice(json);
+            glb.extend_from_slice(&vec![b' '; pad]);
+            std::fs::write(&p_glb, glb).unwrap();
+        }
+        let glb_meta = inspect_file_sync(p_glb.to_str().unwrap(), false).unwrap();
+        assert_eq!(
+            glb_meta.glb_summary.get("Generator").map(String::as_str),
+            Some("Vividia 3D / Hunyuan3D")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

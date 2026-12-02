@@ -3,26 +3,34 @@ use crate::formats::{
     classify_ext, ext_lower, is_rust_image_decodable, is_webview_native_image, mime_for_ext,
     MediaKind,
 };
-use image::ImageReader;
-use percent_encoding::percent_decode_str;
+use crate::metadata::exif::read_tiff_orientation;
+use crate::metadata::jpeg::parse_jpeg_bytes;
+use crate::metadata::webp_gif_svg::parse_webp_bytes;
+use image::{DynamicImage, ImageReader};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use tauri::http::{header, Request, Response, StatusCode};
 use tauri::{AppHandle, Manager, UriSchemeResponder};
+use tokio::sync::Semaphore;
 
-fn parse_query(uri: &str) -> HashMap<String, String> {
+/// Bound heavy thumbnail/preview decode concurrency so opening a 1000-file folder never starves UI or inspect_file.
+static DECODE_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn decode_semaphore() -> &'static Arc<Semaphore> {
+    DECODE_SEM.get_or_init(|| Arc::new(Semaphore::new(6)))
+}
+
+/// Properly parse query string using `url::form_urlencoded::parse` (handles `+` as space, `%20` as space, `%2B` as `+`, UTF-8 diacritics, `#`, `&`).
+pub fn parse_query(uri: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let Some((_, q)) = uri.split_once('?') else {
         return map;
     };
-    for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            let dk = percent_decode_str(k).decode_utf8_lossy().to_string();
-            let dv = percent_decode_str(v).decode_utf8_lossy().to_string();
-            map.insert(dk, dv);
-        }
+    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+        map.insert(k.into_owned(), v.into_owned());
     }
     map
 }
@@ -67,11 +75,34 @@ fn bytes_response(mime: &str, body: Vec<u8>, cache_control: &str) -> Response<Ve
         .unwrap()
 }
 
+/// Detect real image MIME from file header bytes so mismatched extensions (e.g. JPEG saved as .png) still render in WebView2.
+fn sniff_image_mime(head: &[u8]) -> Option<&'static str> {
+    if head.len() >= 8 && head[..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("image/png");
+    }
+    if head.len() >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if head.len() >= 6 && (head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a")) {
+        return Some("image/gif");
+    }
+    if head.len() >= 2 && &head[0..2] == b"BM" {
+        return Some("image/bmp");
+    }
+    let text = String::from_utf8_lossy(head);
+    let trimmed = text.trim_start_matches('\u{FEFF}').trim_start();
+    if trimmed.starts_with("<svg") || trimmed.starts_with("<?xml") {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
 /// Serve a local file with full HTTP Range (`206 Partial Content`) support for instant video/audio scrubbing.
 fn serve_file_with_range(path: &Path, range_header: Option<&str>) -> Response<Vec<u8>> {
     let ext = ext_lower(path);
-    let mime = mime_for_ext(&ext);
-
     let mut file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) => return error_response(StatusCode::NOT_FOUND, &format!("Cannot open file: {e}")),
@@ -79,6 +110,15 @@ fn serve_file_with_range(path: &Path, range_header: Option<&str>) -> Response<Ve
     let total = match file.metadata() {
         Ok(m) => m.len(),
         Err(e) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+
+    let mut head = [0u8; 32];
+    let n_head = file.read(&mut head).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let mime = if classify_ext(&ext) == MediaKind::Image {
+        sniff_image_mime(&head[..n_head]).unwrap_or_else(|| mime_for_ext(&ext))
+    } else {
+        mime_for_ext(&ext)
     };
 
     if let Some(range) = range_header {
@@ -99,7 +139,6 @@ fn serve_file_with_range(path: &Path, range_header: Option<&str>) -> Response<Ve
                         .body(Vec::new())
                         .unwrap();
                 }
-                // Cap single chunk to 4 MB so seeking a multi-GB ProRes/MP4 stays snappy
                 const MAX_CHUNK: u64 = 4 * 1024 * 1024;
                 let requested_end = if end_s.is_empty() {
                     (start + MAX_CHUNK - 1).min(total - 1)
@@ -144,7 +183,6 @@ fn serve_file_with_range(path: &Path, range_header: Option<&str>) -> Response<Ve
         }
     }
 
-    // No range header: serve full file (cap sanity for huge files -> 206 or direct read)
     let mut buf = Vec::with_capacity(total.min(64 * 1024 * 1024) as usize);
     if let Err(e) = file.read_to_end(&mut buf) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("Read failed: {e}"));
@@ -160,7 +198,46 @@ fn serve_file_with_range(path: &Path, range_header: Option<&str>) -> Response<Ve
         .unwrap()
 }
 
-fn generate_rust_image_jpeg(path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
+fn detect_exif_orientation(path: &Path, ext: &str) -> u16 {
+    if !matches!(ext, "jpg" | "jpeg" | "webp" | "tif" | "tiff") {
+        return 1;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return 1;
+    };
+    if matches!(ext, "jpg" | "jpeg") {
+        if let Some(j) = parse_jpeg_bytes(&bytes) {
+            if let Some(ex) = j.exif_raw {
+                return read_tiff_orientation(&ex);
+            }
+        }
+    } else if ext == "webp" {
+        if let Some(w) = parse_webp_bytes(&bytes) {
+            if let Some(ex) = w.exif_raw {
+                return read_tiff_orientation(&ex);
+            }
+        }
+    } else {
+        return read_tiff_orientation(&bytes);
+    }
+    1
+}
+
+fn apply_orientation(img: DynamicImage, orientation: u16) -> DynamicImage {
+    match orientation {
+        2 => img.fliph(),
+        3 => img.rotate180(),
+        4 => img.flipv(),
+        5 => img.rotate90().fliph(),
+        6 => img.rotate90(),
+        7 => img.rotate270().fliph(),
+        8 => img.rotate270(),
+        _ => img,
+    }
+}
+
+pub fn generate_rust_image_jpeg(path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
+    let ext = ext_lower(path);
     let img = ImageReader::open(path)
         .map_err(|e| format!("open image: {e}"))?
         .with_guessed_format()
@@ -168,10 +245,12 @@ fn generate_rust_image_jpeg(path: &Path, max_dim: u32) -> Result<Vec<u8>, String
         .decode()
         .map_err(|e| format!("decode image: {e}"))?;
 
-    let resized = if img.width() > max_dim || img.height() > max_dim {
-        img.thumbnail(max_dim, max_dim)
+    let oriented = apply_orientation(img, detect_exif_orientation(path, &ext));
+
+    let resized = if oriented.width() > max_dim || oriented.height() > max_dim {
+        oriented.thumbnail(max_dim, max_dim)
     } else {
-        img
+        oriented
     };
 
     let rgb = resized.to_rgb8();
@@ -182,30 +261,17 @@ fn generate_rust_image_jpeg(path: &Path, max_dim: u32) -> Result<Vec<u8>, String
     Ok(out.into_inner())
 }
 
-fn serve_thumb(app: &AppHandle, path: &Path, mtime: &str, max_dim: u32) -> Response<Vec<u8>> {
+/// Pure function to generate thumbnail bytes for ANY supported image or video format (also called by our automated format test matrix!).
+pub fn generate_thumbnail_bytes(path: &Path, max_dim: u32) -> Result<(&'static str, Vec<u8>), String> {
     let ext = ext_lower(path);
     let kind = classify_ext(&ext);
 
-    // SVG renders crisp natively — serve directly
     if ext == "svg" {
-        return match std::fs::read(path) {
-            Ok(bytes) => bytes_response("image/svg+xml", bytes, "public, max-age=86400"),
-            Err(e) => error_response(StatusCode::NOT_FOUND, &e.to_string()),
-        };
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        return Ok(("image/svg+xml", bytes));
     }
 
     let dim = max_dim.clamp(96, 640);
-    let key = cache_key(&[&path.to_string_lossy(), mtime, &dim.to_string(), "thumb"]);
-    let cached_file = cache_dir(app, "thumbs").map(|d| d.join(format!("{key}.jpg")));
-
-    if let Some(ref cf) = cached_file {
-        if let Ok(bytes) = std::fs::read(cf) {
-            if !bytes.is_empty() {
-                return bytes_response("image/jpeg", bytes, "public, max-age=86400");
-            }
-        }
-    }
-
     let generated = match kind {
         MediaKind::Image => {
             if is_rust_image_decodable(&ext) {
@@ -216,18 +282,45 @@ fn serve_thumb(app: &AppHandle, path: &Path, mtime: &str, max_dim: u32) -> Respo
             }
         }
         MediaKind::Video => extract_jpeg_frame(path, None, dim, false),
-        _ => return error_response(StatusCode::NOT_FOUND, "No visual thumbnail for this format"),
-    };
+        _ => return Err("No visual thumbnail for this format".to_string()),
+    }?;
+    Ok(("image/jpeg", generated))
+}
 
-    match generated {
-        Ok(bytes) => {
-            if let Some(ref cf) = cached_file {
-                let tmp = cf.with_extension("jpg.tmp");
-                if std::fs::write(&tmp, &bytes).is_ok() {
-                    let _ = std::fs::rename(&tmp, cf);
+fn serve_thumb(app: &AppHandle, path: &Path, mtime: &str, max_dim: u32) -> Response<Vec<u8>> {
+    let ext = ext_lower(path);
+    if ext == "svg" {
+        return match std::fs::read(path) {
+            Ok(bytes) => bytes_response("image/svg+xml", bytes, "public, max-age=86400"),
+            Err(e) => error_response(StatusCode::NOT_FOUND, &e.to_string()),
+        };
+    }
+
+    let dim = max_dim.clamp(96, 640);
+    let key = cache_key(&[&path.to_string_lossy(), mtime, &dim.to_string(), "thumb_v2"]);
+    let cached_file = cache_dir(app, "thumbs").map(|d| d.join(format!("{key}.jpg")));
+
+    // Instant zero-lock disk cache hit!
+    if let Some(ref cf) = cached_file {
+        if let Ok(bytes) = std::fs::read(cf) {
+            if !bytes.is_empty() {
+                return bytes_response("image/jpeg", bytes, "public, max-age=86400");
+            }
+        }
+    }
+
+    let _permit = tauri::async_runtime::block_on(decode_semaphore().acquire()).ok();
+    match generate_thumbnail_bytes(path, dim) {
+        Ok((mime, bytes)) => {
+            if mime == "image/jpeg" {
+                if let Some(ref cf) = cached_file {
+                    let tmp = cf.with_extension("jpg.tmp");
+                    if std::fs::write(&tmp, &bytes).is_ok() {
+                        let _ = std::fs::rename(&tmp, cf);
+                    }
                 }
             }
-            bytes_response("image/jpeg", bytes, "public, max-age=86400")
+            bytes_response(mime, bytes, "public, max-age=86400")
         }
         Err(e) => error_response(StatusCode::UNPROCESSABLE_ENTITY, &e),
     }
@@ -257,6 +350,7 @@ fn serve_scrub(
         }
     }
 
+    let _permit = tauri::async_runtime::block_on(decode_semaphore().acquire()).ok();
     let dur = ffprobe_duration(path).unwrap_or(0.0);
     let seek = if dur > 0.2 {
         let frac = (idx as f64 + 0.5) / (total as f64);
@@ -286,7 +380,7 @@ fn serve_preview(app: &AppHandle, path: &Path, mtime: &str, max_dim: u32) -> Res
     }
 
     let dim = max_dim.clamp(640, 2400);
-    let key = cache_key(&[&path.to_string_lossy(), mtime, &dim.to_string(), "preview"]);
+    let key = cache_key(&[&path.to_string_lossy(), mtime, &dim.to_string(), "preview_v2"]);
     let cached_file = cache_dir(app, "previews").map(|d| d.join(format!("{key}.jpg")));
 
     if let Some(ref cf) = cached_file {
@@ -297,6 +391,7 @@ fn serve_preview(app: &AppHandle, path: &Path, mtime: &str, max_dim: u32) -> Res
         }
     }
 
+    let _permit = tauri::async_runtime::block_on(decode_semaphore().acquire()).ok();
     let is_exr = ext == "exr";
     let res = if is_rust_image_decodable(&ext) && ext != "tif" && ext != "tiff" {
         generate_rust_image_jpeg(path, dim)
@@ -340,7 +435,10 @@ pub fn handle_media_protocol(
         };
         let file_path = PathBuf::from(file_str);
         if !file_path.is_file() {
-            responder.respond(error_response(StatusCode::NOT_FOUND, "File not found"));
+            responder.respond(error_response(
+                StatusCode::NOT_FOUND,
+                &format!("File not found: {}", file_path.display()),
+            ));
             return;
         }
         let mtime = params.get("mtime").map(|s| s.as_str()).unwrap_or("0");
@@ -384,7 +482,7 @@ pub async fn clear_media_cache(app: AppHandle) -> Result<u64, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut freed = 0u64;
         if let Ok(base) = app.path().app_cache_dir() {
-            for sub in ["thumbs", "scrub", "previews"] {
+            for sub in ["thumbs", "scrub", "previews", "folder_meta"] {
                 let d = base.join(sub);
                 if let Ok(rd) = std::fs::read_dir(&d) {
                     for entry in rd.flatten() {

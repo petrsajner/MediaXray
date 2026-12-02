@@ -1,6 +1,7 @@
 // Grid cards + List rows — BOTH display visible image/video thumbnails + filenames + AI badges + video hover-scrub.
+// Supports surgical IN-PLACE badge patching so background metadata updates NEVER tear down DOM or break double-clicks!
 
-import { h } from "./dom.js";
+import { clear, h } from "./dom.js";
 import { badgeClass, fmtBytes, fmtDate, fmtDuration } from "./format.js";
 import { mediaUrl } from "./ipc.js";
 
@@ -36,7 +37,6 @@ function attachVideoHoverScrub(thumbEl, imgEl, entry) {
         slot,
         total: SCRUB_SLOTS,
       });
-      // Preload smoothly so there is zero white flicker during scrub
       const pre = new Image();
       pre.onload = () => {
         if (thumbEl.classList.contains("scrubbing") && lastSlot === slot) {
@@ -56,7 +56,7 @@ function attachVideoHoverScrub(thumbEl, imgEl, entry) {
   });
 }
 
-function makeThumbImage(entry, width, observeFn) {
+function makeThumbImage(entry, width, observeImg) {
   const url = mediaUrl("thumb", {
     path: entry.path,
     mtime: entry.modified || 0,
@@ -75,10 +75,11 @@ function makeThumbImage(entry, width, observeFn) {
     if (ph) ph.style.display = "";
   });
   img.addEventListener("load", () => {
+    img.style.display = "";
     const ph = img.parentElement?.querySelector(".card-ph");
     if (ph) ph.style.display = "none";
   });
-  observeFn(img);
+  observeImg(img);
   return img;
 }
 
@@ -91,10 +92,23 @@ function placeholderIcon(entry) {
   return "📄";
 }
 
-function buildTopBadges(entry, badgeInfo) {
+function fillTopBadges(slotEl, entry, badgeInfo, isMetaMatch) {
+  clear(slotEl);
   const left = [];
   const right = [];
 
+  if (isMetaMatch) {
+    left.push(
+      h(
+        "span",
+        {
+          class: "pill pill-match",
+          title: badgeInfo?.metaSnippet || "Matched in embedded metadata",
+        },
+        "Meta",
+      ),
+    );
+  }
   if (badgeInfo?.hasWatermarkWarning) {
     left.push(
       h(
@@ -113,7 +127,7 @@ function buildTopBadges(entry, badgeInfo) {
         "span",
         {
           class: `pill ${badgeClass(badgeInfo.badge, false)}`,
-          title: badgeInfo.badge,
+          title: badgeInfo.metaSnippet || badgeInfo.badge,
         },
         badgeInfo.badge,
       ),
@@ -130,20 +144,16 @@ function buildTopBadges(entry, badgeInfo) {
     );
   }
 
-  if (!left.length && !right.length) return null;
-  return h(
-    "div",
-    { class: "card-badges-top" },
+  slotEl.append(
     h("div", { style: { display: "flex", gap: "3px", flexWrap: "wrap" } }, ...left),
     h("div", { style: { display: "flex", gap: "3px" } }, ...right),
   );
 }
 
-function buildBottomBadges(entry, badgeInfo) {
-  if (entry.isDir) return null;
-  const left = [];
+function fillBottomBadges(slotEl, entry, badgeInfo) {
+  clear(slotEl);
+  if (entry.isDir) return;
   const right = [];
-
   if (entry.kind === "video") {
     const dur = fmtDuration(badgeInfo?.durationSecs);
     right.push(h("span", { class: "pill pill-dark" }, dur ? `▶ ${dur}` : "▶ VID"));
@@ -152,20 +162,52 @@ function buildBottomBadges(entry, badgeInfo) {
     right.push(h("span", { class: "pill pill-dark" }, dur ? `♪ ${dur}` : "♪ AUD"));
   } else if (entry.kind === "model3d") {
     right.push(h("span", { class: "pill pill-dark" }, entry.ext.toUpperCase()));
-  } else if (["exr", "dpx", "psd", "svg", "tiff", "tif", "gif", "heic", "jxl"].includes(entry.ext)) {
+  } else if (["exr", "dpx", "psd", "svg", "tiff", "tif", "gif", "heic", "heif", "jxl", "avif"].includes(entry.ext)) {
     right.push(h("span", { class: "pill pill-dark" }, entry.ext.toUpperCase()));
   }
+  slotEl.append(h("div", {}), h("div", {}, ...right));
+}
 
-  if (!left.length && !right.length) return null;
+export function buildParentCard(parentPath, onGoUp) {
   return h(
     "div",
-    { class: "card-badges-bottom" },
-    h("div", {}, ...left),
-    h("div", {}, ...right),
+    {
+      class: "file-card parent-card",
+      title: `Go up to ${parentPath}`,
+      onclick: () => onGoUp(),
+    },
+    h("div", { class: "card-thumb" }, h("span", { class: "card-folder-icon" }, "⬆")),
+    h(
+      "div",
+      { class: "card-body" },
+      h("div", { class: "card-label" }, ".. (Up one level)"),
+      h("div", { class: "card-sub" }, h("span", {}, "Parent folder"), h("span", {}, "")),
+    ),
   );
 }
 
-export function buildGridCard(entry, { selected, badgeInfo, thumbWidth, observeImg, handlers }) {
+export function buildParentRow(parentPath, onGoUp) {
+  return h(
+    "div",
+    {
+      class: "list-row",
+      title: `Go up to ${parentPath}`,
+      onclick: () => onGoUp(),
+    },
+    h("div", { class: "list-thumb" }, h("span", { style: { fontSize: "17px", color: "var(--accent-text)" } }, "⬆")),
+    h(
+      "div",
+      { class: "list-name-col" },
+      h("div", { class: "list-name" }, ".. (Up one level)"),
+      h("div", { class: "list-sub" }, parentPath),
+    ),
+    h("div", {}),
+    h("div", { class: "list-cell" }, "UP"),
+    h("div", { class: "list-cell" }, ""),
+  );
+}
+
+export function buildGridCard(entry, { selected, badgeInfo, isMetaMatch, thumbWidth, observeImg, handlers }) {
   const isSel = selected.has(entry.path);
   const thumb = h("div", {
     class: `card-thumb${entry.ext === "svg" ? " is-svg" : ""}`,
@@ -184,22 +226,23 @@ export function buildGridCard(entry, { selected, badgeInfo, thumbWidth, observeI
     thumb.appendChild(h("span", { class: "card-ph" }, placeholderIcon(entry)));
   }
 
-  const topB = buildTopBadges(entry, badgeInfo);
-  const botB = buildBottomBadges(entry, badgeInfo);
-  if (topB) thumb.appendChild(topB);
-  if (botB) thumb.appendChild(botB);
+  const topSlot = h("div", { class: "card-badges-top" });
+  const botSlot = h("div", { class: "card-badges-bottom" });
+  fillTopBadges(topSlot, entry, badgeInfo, isMetaMatch);
+  fillBottomBadges(botSlot, entry, badgeInfo);
+  thumb.append(topSlot, botSlot);
 
   const dims =
     badgeInfo?.width && badgeInfo?.height ? `${badgeInfo.width}×${badgeInfo.height}` : "";
-  const subLeft = entry.isDir ? "Folder" : dims || entry.ext.toUpperCase();
-  const subRight = entry.isDir ? "" : fmtBytes(entry.size);
+  const subLeftEl = h("span", { class: "card-sub-left" }, entry.isDir ? "Folder" : dims || entry.ext.toUpperCase());
+  const subRightEl = h("span", {}, entry.isDir ? "" : fmtBytes(entry.size));
 
   return h(
     "div",
     {
       class: `file-card${isSel ? " selected" : ""}`,
       "data-path": entry.path,
-      title: entry.path,
+      title: badgeInfo?.metaSnippet ? `${entry.name}\n${badgeInfo.metaSnippet}` : entry.path,
       onclick: (e) => handlers.onSelect(entry, e),
       ondblclick: (e) => handlers.onOpen(entry, e),
       oncontextmenu: (e) => {
@@ -212,12 +255,7 @@ export function buildGridCard(entry, { selected, badgeInfo, thumbWidth, observeI
       "div",
       { class: "card-body" },
       h("div", { class: "card-label" }, entry.name),
-      h(
-        "div",
-        { class: "card-sub" },
-        h("span", {}, subLeft),
-        h("span", {}, subRight),
-      ),
+      h("div", { class: "card-sub" }, subLeftEl, subRightEl),
     ),
   );
 }
@@ -234,7 +272,31 @@ export function buildListHead() {
   );
 }
 
-export function buildListRow(entry, { selected, badgeInfo, observeImg, handlers }) {
+function fillListMetaCell(cellEl, badgeInfo, isMetaMatch) {
+  clear(cellEl);
+  if (isMetaMatch) {
+    cellEl.appendChild(h("span", { class: "pill pill-match" }, "Meta"));
+  }
+  if (badgeInfo?.hasWatermarkWarning) {
+    cellEl.appendChild(h("span", { class: "pill pill-wm" }, "⚠"));
+  }
+  if (badgeInfo?.badge) {
+    cellEl.appendChild(
+      h("span", { class: `pill ${badgeClass(badgeInfo.badge, false)}` }, badgeInfo.badge),
+    );
+  } else if (badgeInfo?.hasC2pa) {
+    cellEl.appendChild(h("span", { class: "pill pill-c2pa" }, "C2PA"));
+  }
+}
+
+function listSubText(entry, badgeInfo) {
+  const dims =
+    badgeInfo?.width && badgeInfo?.height ? `${badgeInfo.width}×${badgeInfo.height}` : "";
+  const dur = fmtDuration(badgeInfo?.durationSecs);
+  return [dims, dur, fmtDate(entry.modified)].filter(Boolean).join(" · ");
+}
+
+export function buildListRow(entry, { selected, badgeInfo, isMetaMatch, observeImg, handlers }) {
   const isSel = selected.has(entry.path);
   const thumbWrap = h("div", { class: "list-thumb" });
   if (!entry.isDir && (entry.kind === "image" || entry.kind === "video")) {
@@ -245,29 +307,20 @@ export function buildListRow(entry, { selected, badgeInfo, observeImg, handlers 
     thumbWrap.appendChild(h("span", { style: { fontSize: "18px" } }, placeholderIcon(entry)));
   }
 
-  const badgeCell = h("div", { style: { display: "flex", gap: "3px", alignItems: "center", overflow: "hidden" } });
-  if (badgeInfo?.hasWatermarkWarning) {
-    badgeCell.appendChild(h("span", { class: "pill pill-wm" }, "⚠"));
-  }
-  if (badgeInfo?.badge) {
-    badgeCell.appendChild(
-      h("span", { class: `pill ${badgeClass(badgeInfo.badge, false)}` }, badgeInfo.badge),
-    );
-  } else if (badgeInfo?.hasC2pa) {
-    badgeCell.appendChild(h("span", { class: "pill pill-c2pa" }, "C2PA"));
-  }
+  const badgeCell = h("div", {
+    class: "list-meta-cell",
+    style: { display: "flex", gap: "3px", alignItems: "center", overflow: "hidden" },
+  });
+  fillListMetaCell(badgeCell, badgeInfo, isMetaMatch);
 
-  const dims =
-    badgeInfo?.width && badgeInfo?.height ? `${badgeInfo.width}×${badgeInfo.height}` : "";
-  const dur = fmtDuration(badgeInfo?.durationSecs);
-  const subParts = [dims, dur, fmtDate(entry.modified)].filter(Boolean);
+  const subEl = h("div", { class: "list-sub" }, listSubText(entry, badgeInfo));
 
   return h(
     "div",
     {
       class: `list-row${isSel ? " selected" : ""}`,
       "data-path": entry.path,
-      title: entry.path,
+      title: badgeInfo?.metaSnippet ? `${entry.name}\n${badgeInfo.metaSnippet}` : entry.path,
       onclick: (e) => handlers.onSelect(entry, e),
       ondblclick: (e) => handlers.onOpen(entry, e),
       oncontextmenu: (e) => {
@@ -276,14 +329,34 @@ export function buildListRow(entry, { selected, badgeInfo, observeImg, handlers 
       },
     },
     thumbWrap,
-    h(
-      "div",
-      { class: "list-name-col" },
-      h("div", { class: "list-name" }, entry.name),
-      subParts.length ? h("div", { class: "list-sub" }, subParts.join(" · ")) : null,
-    ),
+    h("div", { class: "list-name-col" }, h("div", { class: "list-name" }, entry.name), subEl),
     badgeCell,
     h("div", { class: "list-cell" }, entry.isDir ? "DIR" : entry.ext.toUpperCase()),
     h("div", { class: "list-cell" }, entry.isDir ? "" : fmtBytes(entry.size)),
   );
+}
+
+/** Surgical IN-PLACE DOM update when a file's metadata finishes loading — zero flicker, never breaks dblclick! */
+export function patchEntryElement(el, entry, badgeInfo, { isMetaMatch = false } = {}) {
+  if (!el) return;
+  if (badgeInfo?.metaSnippet) {
+    el.title = `${entry.name}\n${badgeInfo.metaSnippet}`;
+  }
+  if (el.classList.contains("file-card")) {
+    const topSlot = el.querySelector(".card-badges-top");
+    const botSlot = el.querySelector(".card-badges-bottom");
+    const subLeft = el.querySelector(".card-sub-left");
+    if (topSlot) fillTopBadges(topSlot, entry, badgeInfo, isMetaMatch);
+    if (botSlot) fillBottomBadges(botSlot, entry, badgeInfo);
+    if (subLeft && !entry.isDir) {
+      const dims =
+        badgeInfo?.width && badgeInfo?.height ? `${badgeInfo.width}×${badgeInfo.height}` : "";
+      subLeft.textContent = dims || entry.ext.toUpperCase();
+    }
+  } else if (el.classList.contains("list-row")) {
+    const metaCell = el.querySelector(".list-meta-cell");
+    const subEl = el.querySelector(".list-sub");
+    if (metaCell) fillListMetaCell(metaCell, badgeInfo, isMetaMatch);
+    if (subEl) subEl.textContent = listSubText(entry, badgeInfo);
+  }
 }

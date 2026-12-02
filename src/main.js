@@ -12,6 +12,12 @@ import { showShortcutsModal, showToast } from "./modules/modal.js";
 async function boot() {
   await initIpc();
 
+  let appInfo = { name: "MediaXray", version: "0.2.0", copyright: "© 2026 Petr Sajner" };
+  try {
+    appInfo = await invoke("get_app_info");
+  } catch {}
+  document.title = `${appInfo.name} v${appInfo.version}`;
+
   let appState;
   try {
     appState = await invoke("load_app_state");
@@ -115,20 +121,35 @@ async function boot() {
     {
       class: "btn btn-icon",
       type: "button",
-      title: "Keyboard Shortcuts (?)",
-      onclick: () => showShortcutsModal(),
+      title: "Keyboard Shortcuts & About (?)",
+      onclick: () => showShortcutsModal(appInfo),
     },
     "?",
   );
 
   topbar.append(
-    h("div", { class: "brand" }, h("span", { class: "brand-mark" }, "X"), "MediaXray"),
+    h(
+      "div",
+      { class: "brand" },
+      h("span", { class: "brand-mark" }, "X"),
+      appInfo.name,
+      h(
+        "span",
+        {
+          class: "brand-ver",
+          title: `${appInfo.name} v${appInfo.version} — ${appInfo.copyright}`,
+          onclick: () => showShortcutsModal(appInfo),
+        },
+        `v${appInfo.version}`,
+      ),
+    ),
     openBtn,
     h("div", { class: "topbar-nav" }, backBtn, fwdBtn, upBtn, refreshBtn),
     pathBar,
     h(
       "div",
       { class: "topbar-right" },
+      h("span", { class: "topbar-copy", title: `${appInfo.name} v${appInfo.version}` }, appInfo.copyright),
       h("span", { class: "live-pill", title: "Live folder watch active" }, h("span", { class: "live-dot" }), "Live"),
       cacheBtn,
       themeBtn,
@@ -327,6 +348,11 @@ async function boot() {
       browser.openSelected();
       return;
     }
+    if (e.key === "Backspace") {
+      e.preventDefault();
+      browser.goUp();
+      return;
+    }
     if (e.key === "F2") {
       e.preventDefault();
       browser.renameSelected();
@@ -356,7 +382,7 @@ async function boot() {
       return;
     }
     if (e.key === "?" || (e.shiftKey && e.key === "/")) {
-      showShortcutsModal();
+      showShortcutsModal(appInfo);
     }
   });
 
