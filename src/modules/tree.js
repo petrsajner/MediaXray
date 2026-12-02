@@ -1,6 +1,6 @@
 // Forge-style Folder Tree: Quick Access + Favorites + Drives (lazy-expanded subfolders).
 
-import { clear, h } from "./dom.js";
+import { attachPenTap, clear, h } from "./dom.js";
 import { baseName, fmtBytes } from "./format.js";
 
 function driveName(root) {
@@ -49,7 +49,6 @@ function flatRow(path, label, icon, selected, handlers) {
       role: "treeitem",
       "data-path": path,
       title: path,
-      onclick: () => handlers.onSelect(path),
       oncontextmenu: (e) => {
         e.preventDefault();
         handlers.onContext(path, e);
@@ -60,6 +59,11 @@ function flatRow(path, label, icon, selected, handlers) {
     h("span", { class: "tree-name" }, label),
   );
   row.style.paddingLeft = "8px";
+  attachPenTap(row, {
+    group: "tree-flat",
+    key: path,
+    onTap: () => handlers.onSelect(path),
+  });
   return row;
 }
 
@@ -75,8 +79,6 @@ function renderNode(path, name, level, model, handlers, sub, icon = "📁") {
       role: "treeitem",
       "data-path": path,
       title: path,
-      onclick: () => handlers.onSelect(path),
-      ondblclick: () => handlers.onToggle(path),
       oncontextmenu: (e) => {
         e.preventDefault();
         handlers.onContext(path, e);
@@ -98,6 +100,13 @@ function renderNode(path, name, level, model, handlers, sub, icon = "📁") {
     sub ? h("span", { class: "tree-sub" }, sub) : null,
   );
   row.style.paddingLeft = `${6 + (level - 1) * 14}px`;
+  attachPenTap(row, {
+    group: "tree",
+    key: path,
+    ignoreSelector: ".tree-caret",
+    onTap: () => handlers.onSelect(path),
+    onDoubleTap: () => handlers.onToggle(path),
+  });
   out.push(row);
 
   if (expanded) {

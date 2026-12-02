@@ -1,7 +1,7 @@
 // Grid cards + List rows — BOTH display visible image/video thumbnails + filenames + AI badges + video hover-scrub.
 // Supports surgical IN-PLACE badge patching so background metadata updates NEVER tear down DOM or break double-clicks!
 
-import { clear, h } from "./dom.js";
+import { attachPenTap, clear, h } from "./dom.js";
 import { badgeClass, fmtBytes, fmtDate, fmtDuration } from "./format.js";
 import { mediaUrl } from "./ipc.js";
 
@@ -169,12 +169,11 @@ function fillBottomBadges(slotEl, entry, badgeInfo) {
 }
 
 export function buildParentCard(parentPath, onGoUp) {
-  return h(
+  const card = h(
     "div",
     {
       class: "file-card parent-card",
       title: `Go up to ${parentPath}`,
-      onclick: () => onGoUp(),
     },
     h("div", { class: "card-thumb" }, h("span", { class: "card-folder-icon" }, "⬆")),
     h(
@@ -184,15 +183,16 @@ export function buildParentCard(parentPath, onGoUp) {
       h("div", { class: "card-sub" }, h("span", {}, "Parent folder"), h("span", {}, "")),
     ),
   );
+  attachPenTap(card, { group: "parent", key: parentPath, onTap: () => onGoUp() });
+  return card;
 }
 
 export function buildParentRow(parentPath, onGoUp) {
-  return h(
+  const row = h(
     "div",
     {
       class: "list-row",
       title: `Go up to ${parentPath}`,
-      onclick: () => onGoUp(),
     },
     h("div", { class: "list-thumb" }, h("span", { style: { fontSize: "17px", color: "var(--accent-text)" } }, "⬆")),
     h(
@@ -205,6 +205,8 @@ export function buildParentRow(parentPath, onGoUp) {
     h("div", { class: "list-cell" }, "UP"),
     h("div", { class: "list-cell" }, ""),
   );
+  attachPenTap(row, { group: "parent", key: parentPath, onTap: () => onGoUp() });
+  return row;
 }
 
 export function buildGridCard(entry, { selected, badgeInfo, isMetaMatch, thumbWidth, observeImg, handlers }) {
@@ -237,14 +239,12 @@ export function buildGridCard(entry, { selected, badgeInfo, isMetaMatch, thumbWi
   const subLeftEl = h("span", { class: "card-sub-left" }, entry.isDir ? "Folder" : dims || entry.ext.toUpperCase());
   const subRightEl = h("span", {}, entry.isDir ? "" : fmtBytes(entry.size));
 
-  return h(
+  const card = h(
     "div",
     {
       class: `file-card${isSel ? " selected" : ""}`,
       "data-path": entry.path,
       title: badgeInfo?.metaSnippet ? `${entry.name}\n${badgeInfo.metaSnippet}` : entry.path,
-      onclick: (e) => handlers.onSelect(entry, e),
-      ondblclick: (e) => handlers.onOpen(entry, e),
       oncontextmenu: (e) => {
         e.preventDefault();
         handlers.onContext(entry, e);
@@ -258,6 +258,13 @@ export function buildGridCard(entry, { selected, badgeInfo, isMetaMatch, thumbWi
       h("div", { class: "card-sub" }, subLeftEl, subRightEl),
     ),
   );
+  attachPenTap(card, {
+    group: "files",
+    key: entry.path,
+    onTap: (e) => handlers.onSelect(entry, e),
+    onDoubleTap: (e) => handlers.onOpen(entry, e),
+  });
+  return card;
 }
 
 export function buildListHead() {
@@ -315,14 +322,12 @@ export function buildListRow(entry, { selected, badgeInfo, isMetaMatch, observeI
 
   const subEl = h("div", { class: "list-sub" }, listSubText(entry, badgeInfo));
 
-  return h(
+  const row = h(
     "div",
     {
       class: `list-row${isSel ? " selected" : ""}`,
       "data-path": entry.path,
       title: badgeInfo?.metaSnippet ? `${entry.name}\n${badgeInfo.metaSnippet}` : entry.path,
-      onclick: (e) => handlers.onSelect(entry, e),
-      ondblclick: (e) => handlers.onOpen(entry, e),
       oncontextmenu: (e) => {
         e.preventDefault();
         handlers.onContext(entry, e);
@@ -334,6 +339,13 @@ export function buildListRow(entry, { selected, badgeInfo, isMetaMatch, observeI
     h("div", { class: "list-cell" }, entry.isDir ? "DIR" : entry.ext.toUpperCase()),
     h("div", { class: "list-cell" }, entry.isDir ? "" : fmtBytes(entry.size)),
   );
+  attachPenTap(row, {
+    group: "files",
+    key: entry.path,
+    onTap: (e) => handlers.onSelect(entry, e),
+    onDoubleTap: (e) => handlers.onOpen(entry, e),
+  });
+  return row;
 }
 
 /** Surgical IN-PLACE DOM update when a file's metadata finishes loading — zero flicker, never breaks dblclick! */

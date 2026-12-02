@@ -918,13 +918,13 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     if (el) el.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
-  function selectSingle(entry, { focusList = true } = {}) {
+  function selectSingle(entry, { focusList = true, scrollIntoView = false } = {}) {
     selected.clear();
     selected.add(entry.path);
     primaryPath = entry.path;
     lastAnchorIndex = visibleEntries.findIndex((e) => e.path === entry.path);
     updateSelectionClasses();
-    scrollIntoViewIfNeeded(entry.path);
+    if (scrollIntoView) scrollIntoViewIfNeeded(entry.path);
     if (focusList) filesEl.focus({ preventScroll: true });
     callbacks.onSelectionChanged?.(entry.isDir ? null : entry, selectedMediaEntries());
   }
@@ -1035,7 +1035,7 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     let cur = visibleEntries.findIndex((e) => e.path === primaryPath);
     if (cur < 0) cur = 0;
     else cur = Math.max(0, Math.min(visibleEntries.length - 1, cur + delta));
-    selectSingle(visibleEntries[cur]);
+    selectSingle(visibleEntries[cur], { scrollIntoView: true });
   }
 
   function goUp() {
@@ -1198,9 +1198,9 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
       else if (key === "ArrowDown") moveSelection(cols);
       else if (key === "ArrowUp") moveSelection(-cols);
       else if (key === "Home") {
-        if (visibleEntries.length) selectSingle(visibleEntries[0]);
+        if (visibleEntries.length) selectSingle(visibleEntries[0], { scrollIntoView: true });
       } else if (key === "End") {
-        if (visibleEntries.length) selectSingle(visibleEntries[visibleEntries.length - 1]);
+        if (visibleEntries.length) selectSingle(visibleEntries[visibleEntries.length - 1], { scrollIntoView: true });
       }
     },
     openSelected: () => {

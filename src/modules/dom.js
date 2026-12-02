@@ -67,3 +67,61 @@ export async function copyToClipboard(text) {
   }
   return ok;
 }
+
+/**
+ * Wacom-pen & touch friendly tap / double-tap helper.
+ * Native Chromium `dblclick` drops pen double-taps whenever the stylus drifts >4px between taps
+ * or jitters slightly during press. Here:
+ * - Press jitter tolerance: 28px for pen/touch, 10px for mouse.
+ * - Double-tap: 2 taps on the same key within 800ms ANYWHERE inside the target element (zero 4px drift limit).
+ */
+const _lastTapByGroup = new Map();
+
+export function attachPenTap(el, { group = "default", key, onTap, onDoubleTap, doubleTapMs = 800, ignoreSelector = "button, input, select, textarea, a" }) {
+  el.addEventListener("pointerdown", (downEv) => {
+    if (downEv.button !== 0) return;
+    if (ignoreSelector && downEv.target?.closest?.(ignoreSelector)) return;
+    const pointerId = downEv.pointerId;
+    const startX = downEv.clientX;
+    const startY = downEv.clientY;
+    const pointerType = downEv.pointerType || "mouse";
+    const slop = pointerType === "mouse" ? 10 : 28;
+
+    const cleanup = () => {
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onCancel, true);
+    };
+    const onCancel = (ev) => {
+      if (ev.pointerId === pointerId) cleanup();
+    };
+    const onUp = (upEv) => {
+      if (upEv.pointerId !== pointerId) return;
+      cleanup();
+      if (upEv.button !== 0) return;
+      if (Math.hypot(upEv.clientX - startX, upEv.clientY - startY) > slop) return;
+
+      const now = performance.now();
+      const last = _lastTapByGroup.get(group);
+      const isDouble =
+        Boolean(onDoubleTap) &&
+        !upEv.ctrlKey &&
+        !upEv.metaKey &&
+        !upEv.shiftKey &&
+        last &&
+        last.key === key &&
+        now - last.at <= doubleTapMs;
+
+      if (isDouble) {
+        _lastTapByGroup.delete(group);
+        onDoubleTap(upEv);
+      } else {
+        _lastTapByGroup.set(group, { key, at: now });
+        onTap?.(upEv);
+      }
+    };
+
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onCancel, true);
+  });
+}
+

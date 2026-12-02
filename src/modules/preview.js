@@ -1,6 +1,6 @@
 // Right-top Preview Stage (Image, paused-at-frame-1 Video player, Audio player, 3D card) + Fullscreen Lightbox with Zoom/Pan.
 
-import { clear, copyToClipboard, h } from "./dom.js";
+import { attachPenTap, clear, copyToClipboard, h } from "./dom.js";
 import { fmtBytes, fmtDuration } from "./format.js";
 import { mediaUrl, openExternal, revealInExplorer } from "./ipc.js";
 import { showToast } from "./modal.js";
@@ -185,8 +185,13 @@ export function createPreview(rootEl, { callbacks }) {
         class: "preview-media-img",
         src,
         alt: currentEntry.name,
-        title: "Double-click for Fullscreen Lightbox with Zoom/Pan",
-        ondblclick: () => openLightbox(),
+        draggable: "false",
+        title: "Double-tap for Fullscreen Lightbox with Zoom/Pan",
+      });
+      attachPenTap(img, {
+        group: "preview",
+        key: currentEntry.path,
+        onDoubleTap: () => openLightbox(),
       });
       stage.appendChild(img);
     } else if (currentEntry.kind === "video") {
@@ -269,7 +274,12 @@ export function createPreview(rootEl, { callbacks }) {
       class: "preview-media-img",
       src: poster,
       alt: currentEntry.name,
-      ondblclick: () => openLightbox(),
+      draggable: "false",
+    });
+    attachPenTap(img, {
+      group: "preview",
+      key: currentEntry.path,
+      onDoubleTap: () => openLightbox(),
     });
     const note = h(
       "div",
@@ -381,11 +391,15 @@ export function createPreview(rootEl, { callbacks }) {
         dragging = false;
         img.classList.remove("panning");
       });
-      img.addEventListener("dblclick", () => {
-        zoom = zoom > 1.2 ? 1 : 2.5;
-        panX = 0;
-        panY = 0;
-        applyTransform();
+      attachPenTap(img, {
+        group: "lightbox",
+        key: currentEntry.path,
+        onDoubleTap: () => {
+          zoom = zoom > 1.2 ? 1 : 2.5;
+          panX = 0;
+          panY = 0;
+          applyTransform();
+        },
       });
       stage.appendChild(img);
     } else {

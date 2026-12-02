@@ -1723,6 +1723,14 @@ details.raw-section {
   padding-top: 8px;
   border-top: 1px solid var(--border-hairline);
 }
+.file-card,
+.list-row,
+.tree-item,
+.preview-media-img,
+.lightbox-img,
+.btn {
+  touch-action: manipulation;
+}
 .search-scope-select {
   height: 28px;
   padding: 0 7px;
