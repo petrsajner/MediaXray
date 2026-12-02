@@ -51,6 +51,19 @@ fn is_os_protected(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Filter out macOS AppleDouble resource forks (`._*`), Finder metadata, and Windows thumbnail caches.
+fn is_os_junk_entry(name: &str, is_dir: bool) -> bool {
+    if name.starts_with("._") {
+        return true;
+    }
+    if is_dir {
+        return name.eq_ignore_ascii_case("__MACOSX");
+    }
+    name.eq_ignore_ascii_case(".DS_Store")
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+}
+
 fn modified_ms(meta: &std::fs::Metadata) -> u64 {
     meta.modified()
         .ok()
@@ -171,6 +184,12 @@ pub fn list_dir_sync(path_str: &str) -> Result<DirListing, String> {
             continue;
         }
         let is_dir = meta.is_dir();
+        if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+            if is_os_junk_entry(fname, is_dir) {
+                hidden_skipped += 1;
+                continue;
+            }
+        }
         let ext = if is_dir { String::new() } else { ext_lower(&p) };
         if !is_dir && ext == "txt" {
             if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
@@ -246,7 +265,20 @@ pub async fn list_dir_recursive(path: String, max_files: Option<usize>) -> Resul
         let mut read_errors = 0usize;
         let mut first_read_error = None;
 
-        for item in WalkDir::new(&root).follow_links(false).into_iter() {
+        for item in WalkDir::new(&root)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let is_dir = e.file_type().is_dir();
+                e.file_name()
+                    .to_str()
+                    .map(|n| !is_os_junk_entry(n, is_dir))
+                    .unwrap_or(true)
+            })
+        {
             let entry = match item {
                 Ok(e) => e,
                 Err(e) => {

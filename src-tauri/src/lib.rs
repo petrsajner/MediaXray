@@ -81,6 +81,8 @@ pub fn run() {
             watcher::watch_folder,
             ffmpeg::get_tools_status,
             protocol::clear_media_cache,
+            protocol::check_video_proxy,
+            protocol::prepare_video_proxy,
             metadata::inspect_file,
             metadata::load_folder_cache,
             metadata::scan_badges,
@@ -548,6 +550,36 @@ mod tests {
             glb_meta.glb_summary.get("Generator").map(String::as_str),
             Some("Vividia 3D / Hunyuan3D")
         );
+
+        // Verify macOS AppleDouble `._*`, `.DS_Store`, and `__MACOSX` are completely ignored in list_dir_sync!
+        std::fs::write(dir.join("._prores master.mov"), b"\x00\x05\x16\x07macOS resource fork").unwrap();
+        std::fs::write(dir.join("._SeeDream.png"), b"\x00\x05\x16\x07macOS resource fork").unwrap();
+        std::fs::write(dir.join(".DS_Store"), b"Bud1").unwrap();
+        std::fs::create_dir_all(dir.join("__MACOSX")).unwrap();
+        let listed = crate::fs_ops::list_dir_sync(dir.to_str().unwrap()).unwrap();
+        assert!(
+            !listed.entries.iter().any(|e| e.name.starts_with("._")
+                || e.name == ".DS_Store"
+                || e.name == "__MACOSX"),
+            "macOS junk entries must never be listed"
+        );
+
+        // Verify ProRes 422 10-bit MOV -> playable H.264/MP4 proxy transcode works cleanly!
+        let proxy_out = dir.join("prores_proxy.mp4");
+        crate::ffmpeg::build_playback_proxy(&p_mov_prores, &proxy_out).unwrap();
+        let proxy_meta = inspect_file_sync(proxy_out.to_str().unwrap(), true).unwrap();
+        assert!(
+            proxy_meta
+                .technical
+                .video_codec
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("h.264"),
+            "Proxy should be H.264, got {:?}",
+            proxy_meta.technical.video_codec
+        );
+        assert_eq!(proxy_meta.technical.pixel_format.as_deref(), Some("yuv420p"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

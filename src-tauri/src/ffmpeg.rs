@@ -187,3 +187,56 @@ pub fn extract_jpeg_frame(
     }
     Ok(out.stdout)
 }
+
+/// Fast on-demand H.264/MP4 playback proxy for pro codecs WebView2 cannot decode natively
+/// (Apple ProRes 422/4444, DNxHR/DNxHD, 10-bit HEVC, MKV, AVI, etc.).
+pub fn build_playback_proxy(src: &Path, dst: &Path) -> Result<(), String> {
+    let bin = ffmpeg_path().ok_or_else(|| "ffmpeg not found in PATH".to_string())?;
+    let tmp = dst.with_extension("mp4.tmp");
+    let vf = "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p";
+
+    let out = hidden_command(bin)
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(src)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-vf",
+            vf,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "20",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+        ])
+        .arg(&tmp)
+        .output()
+        .map_err(|e| format!("Failed to spawn ffmpeg for playback proxy: {e}"))?;
+
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "Playback proxy transcode failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    if dst.exists() {
+        let _ = std::fs::remove_file(dst);
+    }
+    std::fs::rename(&tmp, dst).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Failed to finalize playback proxy: {e}")
+    })
+}

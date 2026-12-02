@@ -1,8 +1,9 @@
-// Right-top Preview Stage (Image, paused-at-frame-1 Video player, Audio player, 3D card) + Fullscreen Lightbox with Zoom/Pan.
+// Right-top Preview Stage (Image, paused-at-frame-1 Video player + ProRes/pro-codec proxy playback, Audio player, 3D card)
+// + Fullscreen Lightbox with Zoom/Pan and in-app ProRes playback.
 
 import { attachPenTap, clear, copyToClipboard, h } from "./dom.js";
 import { fmtBytes, fmtDuration } from "./format.js";
-import { mediaUrl, openExternal, revealInExplorer } from "./ipc.js";
+import { invoke, mediaUrl, openExternal, revealInExplorer } from "./ipc.js";
 import { showToast } from "./modal.js";
 
 export function createPreview(rootEl, { callbacks }) {
@@ -10,15 +11,31 @@ export function createPreview(rootEl, { callbacks }) {
   let currentMeta = null;
   let currentSelection = [];
   let activeMediaEl = null; // <video> or <audio> for Spacebar play/pause
+  let triggerProxyPlay = null; // Spacebar can also start ProRes proxy playback!
   let lightboxOpen = false;
+  let stageGen = 0;
 
-  function render() {
+  // Keep header & stage separate so metadata arriving 15ms after selection updates the header WITHOUT resetting an active video!
+  let lastStageKey = "";
+  let batchBarHost = null;
+  let headerHost = null;
+  let stageHost = null;
+
+  function ensureShell() {
+    if (batchBarHost && headerHost && stageHost) return;
     clear(rootEl);
-    activeMediaEl = null;
+    batchBarHost = h("div", {});
+    headerHost = h("div", {});
+    stageHost = h("div", { class: "preview-stage" });
+    rootEl.append(batchBarHost, headerHost, stageHost);
+  }
 
-    // Multi-select batch strip when >1 file selected
+  function renderBatchAndHeader() {
+    clear(batchBarHost);
+    clear(headerHost);
+
     if (currentSelection.length > 1) {
-      rootEl.appendChild(
+      batchBarHost.appendChild(
         h(
           "div",
           { class: "batch-bar" },
@@ -72,18 +89,7 @@ export function createPreview(rootEl, { callbacks }) {
       );
     }
 
-    if (!currentEntry) {
-      rootEl.appendChild(
-        h(
-          "div",
-          { class: "empty-state" },
-          h("div", { class: "empty-icon" }, "🔎"),
-          h("div", { class: "empty-title" }, "No file selected"),
-          h("div", {}, "Click any thumbnail on the left or press ↑ / ↓ to inspect its preview and metadata."),
-        ),
-      );
-      return;
-    }
+    if (!currentEntry) return;
 
     const tech = currentMeta?.technical;
     const dimsStr = tech?.width && tech?.height ? `${tech.width}×${tech.height}` : "";
@@ -99,81 +105,108 @@ export function createPreview(rootEl, { callbacks }) {
 
     const hasPrompt = Boolean(currentMeta?.ai?.prompt);
 
-    const header = h(
-      "div",
-      { class: "preview-header" },
+    headerHost.appendChild(
       h(
         "div",
-        { class: "preview-title-wrap" },
-        h("div", { class: "preview-filename", title: currentEntry.path }, currentEntry.name),
-        h("div", { class: "preview-dims" }, infoBits),
-      ),
-      h(
-        "div",
-        { class: "preview-actions" },
-        hasPrompt
-          ? h(
-              "button",
-              {
-                class: "btn btn-sm btn-primary",
-                type: "button",
-                title: "Copy extracted prompt (Ctrl+C)",
-                onclick: async () => {
-                  await copyToClipboard(currentMeta.ai.prompt);
-                  showToast("Prompt copied to clipboard", "ok");
+        { class: "preview-header" },
+        h(
+          "div",
+          { class: "preview-title-wrap" },
+          h("div", { class: "preview-filename", title: currentEntry.path }, currentEntry.name),
+          h("div", { class: "preview-dims" }, infoBits),
+        ),
+        h(
+          "div",
+          { class: "preview-actions" },
+          hasPrompt
+            ? h(
+                "button",
+                {
+                  class: "btn btn-sm btn-primary",
+                  type: "button",
+                  title: "Copy extracted prompt (Ctrl+C)",
+                  onclick: async () => {
+                    await copyToClipboard(currentMeta.ai.prompt);
+                    showToast("Prompt copied to clipboard", "ok");
+                  },
                 },
-              },
-              "Copy Prompt",
-            )
-          : null,
-        currentEntry.kind === "image" || currentEntry.kind === "video"
-          ? h(
-              "button",
-              {
-                class: "btn btn-sm",
-                type: "button",
-                title: "Open Fullscreen Lightbox (Enter / Double-click)",
-                onclick: () => openLightbox(),
-              },
-              "⛶",
-            )
-          : null,
-        h(
-          "button",
-          {
-            class: "btn btn-sm",
-            type: "button",
-            title: "Reveal in Explorer",
-            onclick: () => revealInExplorer(currentEntry.path),
-          },
-          "📂",
-        ),
-        h(
-          "button",
-          {
-            class: "btn btn-sm",
-            type: "button",
-            title: "Rename (F2)",
-            onclick: () => callbacks.onRenameSelected?.(),
-          },
-          "✎",
-        ),
-        h(
-          "button",
-          {
-            class: "btn btn-sm btn-danger",
-            type: "button",
-            title: "Move to Recycle Bin (Del)",
-            onclick: () => callbacks.onTrashSelected?.(),
-          },
-          "🗑",
+                "Copy Prompt",
+              )
+            : null,
+          currentEntry.kind === "image" || currentEntry.kind === "video"
+            ? h(
+                "button",
+                {
+                  class: "btn btn-sm",
+                  type: "button",
+                  title: "Open Fullscreen Lightbox (Enter / Double-tap)",
+                  onclick: () => openLightbox(),
+                },
+                "⛶",
+              )
+            : null,
+          h(
+            "button",
+            {
+              class: "btn btn-sm",
+              type: "button",
+              title: "Reveal in Explorer",
+              onclick: () => revealInExplorer(currentEntry.path),
+            },
+            "📂",
+          ),
+          h(
+            "button",
+            {
+              class: "btn btn-sm",
+              type: "button",
+              title: "Rename (F2)",
+              onclick: () => callbacks.onRenameSelected?.(),
+            },
+            "✎",
+          ),
+          h(
+            "button",
+            {
+              class: "btn btn-sm btn-danger",
+              type: "button",
+              title: "Move to Recycle Bin (Del)",
+              onclick: () => callbacks.onTrashSelected?.(),
+            },
+            "🗑",
+          ),
         ),
       ),
     );
+  }
 
-    const stage = h("div", {
-      class: `preview-stage${tech?.hasAlpha || currentEntry.ext === "png" || currentEntry.ext === "webp" || currentEntry.ext === "svg" ? " alpha-bg" : ""}`,
-    });
+  function renderStage() {
+    const myGen = ++stageGen;
+    clear(stageHost);
+    activeMediaEl = null;
+    triggerProxyPlay = null;
+
+    if (!currentEntry) {
+      stageHost.className = "preview-stage";
+      stageHost.appendChild(
+        h(
+          "div",
+          { class: "empty-state" },
+          h("div", { class: "empty-icon" }, "🔎"),
+          h("div", { class: "empty-title" }, "No file selected"),
+          h("div", {}, "Tap any thumbnail on the left or press ↑ / ↓ to inspect its preview and metadata."),
+        ),
+      );
+      return;
+    }
+
+    const tech = currentMeta?.technical;
+    const isAlpha =
+      tech?.hasAlpha ||
+      currentEntry.ext === "png" ||
+      currentEntry.ext === "webp" ||
+      currentEntry.ext === "svg";
+    stageHost.className = `preview-stage${isAlpha ? " alpha-bg" : ""}`;
 
     if (currentEntry.kind === "image") {
       const src = mediaUrl("preview", {
@@ -193,36 +226,32 @@ export function createPreview(rootEl, { callbacks }) {
         key: currentEntry.path,
         onDoubleTap: () => openLightbox(),
       });
-      stage.appendChild(img);
+      stageHost.appendChild(img);
     } else if (currentEntry.kind === "video") {
+      const entry = currentEntry;
       const poster = mediaUrl("thumb", {
-        path: currentEntry.path,
-        mtime: currentEntry.modified || 0,
+        path: entry.path,
+        mtime: entry.modified || 0,
         w: 960,
       });
-      const playable = tech ? tech.webviewPlayable !== false : true;
       const wrap = h("div", { class: "preview-video-wrap" });
+      stageHost.appendChild(wrap);
+
+      const playable = tech ? tech.webviewPlayable !== false : !["mkv", "avi"].includes(entry.ext);
 
       if (playable) {
-        const video = h("video", {
-          class: "preview-media-video",
-          src: mediaUrl("file", { path: currentEntry.path, mtime: currentEntry.modified || 0 }),
-          poster,
-          controls: true,
-          preload: "metadata",
-          ondblclick: () => openLightbox(),
+        mountVideoPlayer(wrap, mediaUrl("file", { path: entry.path, mtime: entry.modified || 0 }), poster, {
+          entry,
+          isProxy: false,
+          autoPlay: false,
+          onError: () => {
+            if (myGen !== stageGen) return;
+            mountProVideoFallback(wrap, entry, poster, myGen);
+          },
         });
-        video.addEventListener("error", () => {
-          // Graceful fallback to FFmpeg first-frame preview if codec (e.g. ProRes/HEVC) isn't decoded by WebView2
-          clear(wrap);
-          renderVideoFallback(wrap, poster);
-        });
-        activeMediaEl = video;
-        wrap.appendChild(video);
       } else {
-        renderVideoFallback(wrap, poster);
+        mountProVideoFallback(wrap, entry, poster, myGen);
       }
-      stage.appendChild(wrap);
     } else if (currentEntry.kind === "audio") {
       const audio = h("audio", {
         src: mediaUrl("file", { path: currentEntry.path, mtime: currentEntry.modified || 0 }),
@@ -230,7 +259,7 @@ export function createPreview(rootEl, { callbacks }) {
         preload: "metadata",
       });
       activeMediaEl = audio;
-      stage.appendChild(
+      stageHost.appendChild(
         h(
           "div",
           { class: "preview-audio-card" },
@@ -240,65 +269,176 @@ export function createPreview(rootEl, { callbacks }) {
         ),
       );
     } else if (currentEntry.kind === "model3d") {
-      const summary = currentMeta?.glbSummary || {};
-      const rows = Object.entries(summary).slice(0, 6);
-      stage.appendChild(
+      render3dCard(stageHost);
+    }
+  }
+
+  function render3dCard(target) {
+    const summary = currentMeta?.glbSummary || {};
+    const rows = Object.entries(summary).slice(0, 6);
+    target.appendChild(
+      h(
+        "div",
+        { class: "preview-3d-card" },
+        h("div", { style: { fontSize: "30px" } }, "🧊"),
+        h("div", { style: { fontWeight: "700" } }, currentEntry.name),
+        rows.length
+          ? h(
+              "div",
+              { class: "kv-grid", style: { width: "100%" } },
+              ...rows.map(([k, v]) =>
+                h(
+                  "div",
+                  { class: "kv-tile" },
+                  h("div", { class: "kv-k" }, k),
+                  h("div", { class: "kv-v" }, v),
+                ),
+              ),
+            )
+          : h("div", { style: { color: "var(--muted)" } }, "3D glTF / GLB asset — inspect full JSON in All & Raw tab"),
+      ),
+    );
+  }
+
+  function mountVideoPlayer(wrap, src, poster, { entry, isProxy, autoPlay, onError }) {
+    clear(wrap);
+    triggerProxyPlay = null;
+    const video = h("video", {
+      class: "preview-media-video",
+      src,
+      poster,
+      controls: true,
+      preload: autoPlay ? "auto" : "metadata",
+    });
+    if (onError) {
+      video.addEventListener("error", onError);
+    }
+    attachPenTap(video, {
+      group: "preview-vid",
+      key: entry.path,
+      onDoubleTap: () => openLightbox(),
+    });
+    activeMediaEl = video;
+    wrap.appendChild(video);
+    if (isProxy) {
+      wrap.appendChild(
         h(
           "div",
-          { class: "preview-3d-card" },
-          h("div", { style: { fontSize: "30px" } }, "🧊"),
-          h("div", { style: { fontWeight: "700" } }, currentEntry.name),
-          rows.length
-            ? h(
-                "div",
-                { class: "kv-grid", style: { width: "100%" } },
-                ...rows.map(([k, v]) =>
-                  h(
-                    "div",
-                    { class: "kv-tile" },
-                    h("div", { class: "kv-k" }, k),
-                    h("div", { class: "kv-v" }, v),
-                  ),
-                ),
-              )
-            : h("div", { style: { color: "var(--muted)" } }, "3D glTF / GLB asset — inspect full JSON in All & Raw tab"),
+          { class: "proxy-badge", title: "Playing via cached FFmpeg H.264 preview proxy (original file untouched)" },
+          "Proxy Playback",
         ),
       );
     }
-
-    rootEl.append(header, stage);
+    if (autoPlay) {
+      video.play().catch(() => {});
+    }
   }
 
-  function renderVideoFallback(wrap, poster) {
+  async function mountProVideoFallback(wrap, entry, poster, myGen) {
+    clear(wrap);
+    activeMediaEl = null;
+
+    // 1. Instant check: if playback proxy is already cached on disk, play natively immediately!
+    try {
+      const existing = await invoke("check_video_proxy", {
+        path: entry.path,
+        mtime: entry.modified || 0,
+      });
+      if (myGen !== stageGen) return;
+      if (existing) {
+        mountVideoPlayer(
+          wrap,
+          mediaUrl("file", { path: existing, mtime: entry.modified || 0 }),
+          poster,
+          { entry, isProxy: true, autoPlay: false },
+        );
+        return;
+      }
+    } catch {
+      // fall through to poster + Play button
+    }
+
+    // 2. Show crisp first-frame poster + centered Play button (zero stutter while arrow-keying!)
     const img = h("img", {
       class: "preview-media-img",
       src: poster,
-      alt: currentEntry.name,
+      alt: entry.name,
       draggable: "false",
     });
     attachPenTap(img, {
       group: "preview",
-      key: currentEntry.path,
+      key: entry.path,
       onDoubleTap: () => openLightbox(),
     });
+
+    const codecHint = currentMeta?.technical?.videoCodec || entry.ext.toUpperCase();
+    const shortCodec = codecHint.toLowerCase().includes("prores")
+      ? "ProRes"
+      : codecHint.toLowerCase().includes("dnx")
+        ? "DNxHR"
+        : entry.ext.toUpperCase();
+
+    let building = false;
+    const playOverlayBtn = h(
+      "button",
+      {
+        class: "pro-play-btn",
+        type: "button",
+        title: `Play ${shortCodec} inside MediaXray (Space)`,
+        onclick: () => startProxyBuild(),
+      },
+      h("span", { class: "pro-play-icon" }, "▶"),
+      h("span", {}, `Play ${shortCodec}`),
+    );
+
+    const startProxyBuild = async () => {
+      if (building) return;
+      building = true;
+      playOverlayBtn.disabled = true;
+      clear(playOverlayBtn);
+      playOverlayBtn.append(h("span", {}, `Preparing ${shortCodec} playback…`));
+      try {
+        const proxyPath = await invoke("prepare_video_proxy", {
+          path: entry.path,
+          mtime: entry.modified || 0,
+        });
+        if (myGen !== stageGen) return;
+        mountVideoPlayer(
+          wrap,
+          mediaUrl("file", { path: proxyPath, mtime: entry.modified || 0 }),
+          poster,
+          { entry, isProxy: true, autoPlay: true },
+        );
+      } catch (err) {
+        if (myGen !== stageGen) return;
+        building = false;
+        playOverlayBtn.disabled = false;
+        clear(playOverlayBtn);
+        playOverlayBtn.append(h("span", { class: "pro-play-icon" }, "▶"), h("span", {}, `Retry ${shortCodec}`));
+        showToast(String(err), "err", 5000);
+      }
+    };
+
+    triggerProxyPlay = startProxyBuild;
+
     const note = h(
       "div",
       { class: "preview-fallback-note" },
-      h("span", {}, "FFmpeg frame preview (pro/unplayable WebView codec)"),
+      h("span", {}, `${shortCodec} · Press Space or click Play to preview in-app`),
       h(
         "button",
         {
-          class: "btn btn-sm btn-primary",
+          class: "btn btn-sm",
           type: "button",
-          onclick: () => openExternal(currentEntry.path),
+          onclick: () => openExternal(entry.path),
         },
-        "Play External",
+        "External",
       ),
     );
-    wrap.append(img, note);
+    wrap.append(img, playOverlayBtn, note);
   }
 
-  // ── Fullscreen Lightbox (with smooth zoom & drag-pan for images) ──
+  // ── Fullscreen Lightbox (with smooth zoom/pan + in-app ProRes proxy playback) ──
   function openLightbox() {
     if (!currentEntry || (currentEntry.kind !== "image" && currentEntry.kind !== "video")) return;
     if (activeMediaEl && !activeMediaEl.paused) {
@@ -307,6 +447,7 @@ export function createPreview(rootEl, { callbacks }) {
     const lbRoot = document.getElementById("lightbox-root");
     clear(lbRoot);
     lightboxOpen = true;
+    const entry = currentEntry;
 
     let zoom = 1;
     let panX = 0;
@@ -345,15 +486,15 @@ export function createPreview(rootEl, { callbacks }) {
 
     const stage = h("div", { class: "lightbox-stage" });
 
-    if (currentEntry.kind === "image") {
+    if (entry.kind === "image") {
       const img = h("img", {
         class: "lightbox-img",
         src: mediaUrl("preview", {
-          path: currentEntry.path,
-          mtime: currentEntry.modified || 0,
+          path: entry.path,
+          mtime: entry.modified || 0,
           w: 2400,
         }),
-        alt: currentEntry.name,
+        alt: entry.name,
         draggable: "false",
       });
       const applyTransform = () => {
@@ -393,7 +534,7 @@ export function createPreview(rootEl, { callbacks }) {
       });
       attachPenTap(img, {
         group: "lightbox",
-        key: currentEntry.path,
+        key: entry.path,
         onDoubleTap: () => {
           zoom = zoom > 1.2 ? 1 : 2.5;
           panX = 0;
@@ -404,19 +545,54 @@ export function createPreview(rootEl, { callbacks }) {
       stage.appendChild(img);
     } else {
       const poster = mediaUrl("thumb", {
-        path: currentEntry.path,
-        mtime: currentEntry.modified || 0,
+        path: entry.path,
+        mtime: entry.modified || 0,
         w: 1280,
       });
-      const vid = h("video", {
-        class: "lightbox-video",
-        src: mediaUrl("file", { path: currentEntry.path, mtime: currentEntry.modified || 0 }),
-        poster,
-        controls: true,
-        preload: "auto",
-      });
-      stage.appendChild(vid);
-      vid.play().catch(() => {});
+      const playable = currentMeta?.technical ? currentMeta.technical.webviewPlayable !== false : !["mkv", "avi"].includes(entry.ext);
+
+      const loadLightboxProxy = async () => {
+        clear(stage);
+        stage.appendChild(
+          h("div", { style: { color: "#e2e8f0", fontSize: "13px" } }, "Preparing ProRes / proxy playback…"),
+        );
+        try {
+          const proxyPath = await invoke("prepare_video_proxy", {
+            path: entry.path,
+            mtime: entry.modified || 0,
+          });
+          if (!lightboxOpen || currentEntry?.path !== entry.path) return;
+          clear(stage);
+          const v = h("video", {
+            class: "lightbox-video",
+            src: mediaUrl("file", { path: proxyPath, mtime: entry.modified || 0 }),
+            poster,
+            controls: true,
+            preload: "auto",
+          });
+          stage.appendChild(v);
+          v.play().catch(() => {});
+        } catch (err) {
+          if (!lightboxOpen) return;
+          clear(stage);
+          stage.appendChild(h("div", { style: { color: "#ff9a9a" } }, String(err)));
+        }
+      };
+
+      if (playable) {
+        const vid = h("video", {
+          class: "lightbox-video",
+          src: mediaUrl("file", { path: entry.path, mtime: entry.modified || 0 }),
+          poster,
+          controls: true,
+          preload: "auto",
+        });
+        vid.addEventListener("error", () => loadLightboxProxy());
+        stage.appendChild(vid);
+        vid.play().catch(() => {});
+      } else {
+        loadLightboxProxy();
+      }
     }
 
     const bar = h(
@@ -425,13 +601,13 @@ export function createPreview(rootEl, { callbacks }) {
       h(
         "div",
         { style: { display: "flex", alignItems: "center", gap: "10px", minWidth: "0" } },
-        h("strong", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, currentEntry.name),
-        currentEntry.kind === "image" ? zoomBadge : null,
+        h("strong", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, entry.name),
+        entry.kind === "image" ? zoomBadge : null,
       ),
       h(
         "div",
         { style: { display: "flex", gap: "6px" } },
-        currentEntry.kind === "image"
+        entry.kind === "image"
           ? h("span", { style: { fontSize: "11.5px", color: "#94a3b8", alignSelf: "center" } }, "Scroll to zoom · Drag to pan · ←/→ switch")
           : h("span", { style: { fontSize: "11.5px", color: "#94a3b8", alignSelf: "center" } }, "←/→ switch · Esc close"),
         h("button", { class: "btn btn-sm", type: "button", onclick: close }, "Close (Esc)"),
@@ -455,12 +631,34 @@ export function createPreview(rootEl, { callbacks }) {
 
   return {
     update(entry, meta, selectionList) {
+      ensureShell();
+      const prevEntryPath = currentEntry?.path || null;
+      const prevPlayable = currentMeta?.technical?.webviewPlayable;
       currentEntry = entry;
       currentMeta = meta;
       currentSelection = selectionList || (entry ? [entry] : []);
-      render();
+
+      renderBatchAndHeader();
+
+      const nextStageKey = entry
+        ? `${entry.path}|${entry.modified || 0}|${entry.kind === "model3d" ? (meta ? "m" : "n") : ""}`
+        : "";
+      const codecBecameUnplayable =
+        entry?.kind === "video" &&
+        prevEntryPath === entry.path &&
+        prevPlayable !== false &&
+        meta?.technical?.webviewPlayable === false;
+
+      if (nextStageKey !== lastStageKey || codecBecameUnplayable) {
+        lastStageKey = nextStageKey;
+        renderStage();
+      }
     },
     togglePlayPause() {
+      if (triggerProxyPlay) {
+        triggerProxyPlay();
+        return true;
+      }
       if (!activeMediaEl) return false;
       if (activeMediaEl.paused) {
         activeMediaEl.play().catch(() => {});

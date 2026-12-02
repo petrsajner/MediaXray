@@ -1,6 +1,6 @@
 [package]
 name = "mediaxray"
-version = "0.2.2"
+version = "0.2.3"
 description = "MediaXray - fast local AI & VFX media browser and metadata inspector"
 authors = ["Petr Sajner"]
 edition = "2021"

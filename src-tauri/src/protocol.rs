@@ -1,4 +1,4 @@
-use crate::ffmpeg::{extract_jpeg_frame, ffprobe_duration};
+use crate::ffmpeg::{build_playback_proxy, extract_jpeg_frame, ffprobe_duration};
 use crate::formats::{
     classify_ext, ext_lower, is_rust_image_decodable, is_webview_native_image, mime_for_ext,
     MediaKind,
@@ -477,12 +477,53 @@ pub fn handle_media_protocol(
     });
 }
 
+fn proxy_file_for(app: &AppHandle, path: &str, mtime: &str) -> Option<PathBuf> {
+    let dir = cache_dir(app, "play_proxy")?;
+    let key = cache_key(&[path, mtime, "proxy_h264_v1"]);
+    Some(dir.join(format!("{key}.mp4")))
+}
+
+/// Instant check: returns cached playback proxy path if already built on disk.
+#[tauri::command]
+pub fn check_video_proxy(app: AppHandle, path: String, mtime: u64) -> Option<String> {
+    let f = proxy_file_for(&app, &path, &mtime.to_string())?;
+    if f.is_file() && f.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        Some(f.to_string_lossy().to_string())
+    } else {
+        None
+    }
+}
+
+/// Build (or return cached) H.264/MP4 playback proxy for ProRes / DNxHR / MKV / AVI / unplayable codecs.
+#[tauri::command]
+pub async fn prepare_video_proxy(
+    app: AppHandle,
+    path: String,
+    mtime: u64,
+) -> Result<String, String> {
+    let dst = proxy_file_for(&app, &path, &mtime.to_string())
+        .ok_or_else(|| "Unable to resolve cache directory".to_string())?;
+    if dst.is_file() && dst.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(dst.to_string_lossy().to_string());
+    }
+    let src = PathBuf::from(&path);
+    if !src.is_file() {
+        return Err(format!("Video file not found: {path}"));
+    }
+    let dst_clone = dst.clone();
+    tauri::async_runtime::spawn_blocking(move || build_playback_proxy(&src, &dst_clone))
+        .await
+        .map_err(|e| format!("prepare_video_proxy task failed: {e}"))??;
+
+    Ok(dst.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 pub async fn clear_media_cache(app: AppHandle) -> Result<u64, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut freed = 0u64;
         if let Ok(base) = app.path().app_cache_dir() {
-            for sub in ["thumbs", "scrub", "previews", "folder_meta"] {
+            for sub in ["thumbs", "scrub", "previews", "folder_meta", "play_proxy"] {
                 let d = base.join(sub);
                 if let Ok(rd) = std::fs::read_dir(&d) {
                     for entry in rd.flatten() {
