@@ -154,6 +154,22 @@ textarea {
   border: 2px solid transparent;
   background-clip: content-box;
 }
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-resizer {
+  background: linear-gradient(
+    135deg,
+    transparent 50%,
+    var(--text-dim) 50%,
+    var(--text-dim) 58%,
+    transparent 58%,
+    transparent 74%,
+    var(--text-dim) 74%,
+    var(--text-dim) 82%,
+    transparent 82%
+  );
+}
 
 /* ── App Shell ── */
 
