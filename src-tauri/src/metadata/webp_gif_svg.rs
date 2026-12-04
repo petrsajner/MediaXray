@@ -1,5 +1,14 @@
 use regex::Regex;
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+static SVG_RE_XMP: OnceLock<Regex> = OnceLock::new();
+static SVG_RE_TAG: OnceLock<Regex> = OnceLock::new();
+static SVG_RE_W: OnceLock<Regex> = OnceLock::new();
+static SVG_RE_H: OnceLock<Regex> = OnceLock::new();
+static SVG_RE_VB: OnceLock<Regex> = OnceLock::new();
+static SVG_RE_TITLE: OnceLock<Regex> = OnceLock::new();
+static SVG_RE_DESC: OnceLock<Regex> = OnceLock::new();
 
 #[derive(Debug, Clone, Default)]
 pub struct WebpExtracted {
@@ -186,54 +195,47 @@ pub fn parse_svg_bytes(bytes: &[u8]) -> Option<SvgExtracted> {
     }
     let mut out = SvgExtracted::default();
 
-    if let Ok(re_xmp) = Regex::new(r"(?is)<x:xmpmeta\b[\s\S]*?</x:xmpmeta>") {
-        if let Some(m) = re_xmp.find(&text) {
-            out.xmp_xml = Some(m.as_str().to_string());
-        }
+    let re_xmp = SVG_RE_XMP.get_or_init(|| Regex::new(r"(?is)<x:xmpmeta\b[\s\S]*?</x:xmpmeta>").unwrap());
+    if let Some(m) = re_xmp.find(&text) {
+        out.xmp_xml = Some(m.as_str().to_string());
     }
-    if let Ok(re_svg) = Regex::new(r"(?is)<svg\b[^>]*>") {
-        if let Some(m) = re_svg.find(&text) {
-            let tag = m.as_str();
-            if let Ok(rw) = Regex::new(r#"(?i)\swidth\s*=\s*["']\s*([\d.]+)"#) {
-                if let Some(c) = rw.captures(tag) {
+    let re_svg = SVG_RE_TAG.get_or_init(|| Regex::new(r"(?is)<svg\b[^>]*>").unwrap());
+    if let Some(m) = re_svg.find(&text) {
+        let tag = m.as_str();
+        let rw = SVG_RE_W.get_or_init(|| Regex::new(r#"(?i)\swidth\s*=\s*["']\s*([\d.]+)"#).unwrap());
+        if let Some(c) = rw.captures(tag) {
+            out.width = c[1].parse::<f64>().ok().map(|v| v.round() as u32);
+        }
+        let rh = SVG_RE_H.get_or_init(|| Regex::new(r#"(?i)\sheight\s*=\s*["']\s*([\d.]+)"#).unwrap());
+        if let Some(c) = rh.captures(tag) {
+            out.height = c[1].parse::<f64>().ok().map(|v| v.round() as u32);
+        }
+        if out.width.is_none() || out.height.is_none() {
+            let rvb = SVG_RE_VB.get_or_init(|| {
+                Regex::new(r#"(?i)\sviewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)"#).unwrap()
+            });
+            if let Some(c) = rvb.captures(tag) {
+                if out.width.is_none() {
                     out.width = c[1].parse::<f64>().ok().map(|v| v.round() as u32);
                 }
-            }
-            if let Ok(rh) = Regex::new(r#"(?i)\sheight\s*=\s*["']\s*([\d.]+)"#) {
-                if let Some(c) = rh.captures(tag) {
-                    out.height = c[1].parse::<f64>().ok().map(|v| v.round() as u32);
-                }
-            }
-            if out.width.is_none() || out.height.is_none() {
-                if let Ok(rvb) = Regex::new(
-                    r#"(?i)\sviewBox\s*=\s*["']\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)"#,
-                ) {
-                    if let Some(c) = rvb.captures(tag) {
-                        if out.width.is_none() {
-                            out.width = c[1].parse::<f64>().ok().map(|v| v.round() as u32);
-                        }
-                        if out.height.is_none() {
-                            out.height = c[2].parse::<f64>().ok().map(|v| v.round() as u32);
-                        }
-                    }
+                if out.height.is_none() {
+                    out.height = c[2].parse::<f64>().ok().map(|v| v.round() as u32);
                 }
             }
         }
     }
-    if let Ok(rt) = Regex::new(r"(?is)<title\b[^>]*>([\s\S]*?)</title>") {
-        if let Some(c) = rt.captures(&text) {
-            let s = c[1].trim().to_string();
-            if !s.is_empty() {
-                out.title = Some(s);
-            }
+    let rt = SVG_RE_TITLE.get_or_init(|| Regex::new(r"(?is)<title\b[^>]*>([\s\S]*?)</title>").unwrap());
+    if let Some(c) = rt.captures(&text) {
+        let s = c[1].trim().to_string();
+        if !s.is_empty() {
+            out.title = Some(s);
         }
     }
-    if let Ok(rd) = Regex::new(r"(?is)<desc\b[^>]*>([\s\S]*?)</desc>") {
-        if let Some(c) = rd.captures(&text) {
-            let s = c[1].trim().to_string();
-            if !s.is_empty() {
-                out.desc = Some(s);
-            }
+    let rd = SVG_RE_DESC.get_or_init(|| Regex::new(r"(?is)<desc\b[^>]*>([\s\S]*?)</desc>").unwrap());
+    if let Some(c) = rd.captures(&text) {
+        let s = c[1].trim().to_string();
+        if !s.is_empty() {
+            out.desc = Some(s);
         }
     }
     Some(out)

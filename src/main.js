@@ -12,7 +12,7 @@ import { showShortcutsModal, showToast } from "./modules/modal.js";
 async function boot() {
   await initIpc();
 
-  let appInfo = { name: "MediaXray", version: "0.2.0", copyright: "© 2026 Petr Sajner" };
+  let appInfo = { name: "MediaXray", version: "0.2.4", copyright: "© 2026 Petr Sajner" };
   try {
     appInfo = await invoke("get_app_info");
   } catch {}
@@ -104,17 +104,25 @@ async function boot() {
     {
       class: "btn btn-sm",
       type: "button",
-      title: "Clear cached thumbnails and previews",
+      title: "Clear cached thumbnails, previews, and metadata",
       onclick: async () => {
         try {
           const freed = await invoke("clear_media_cache");
+          browser?.clearBadgeCache();
           showToast(`Cache cleared (${fmtBytes(freed)} freed)`, "ok");
+          await browser?.refresh();
         } catch (err) {
           showToast(String(err), "err");
         }
       },
     },
     "Clear Cache",
+  );
+  const livePill = h(
+    "span",
+    { class: "live-pill", title: "Live folder watch", style: { display: "none" } },
+    h("span", { class: "live-dot" }),
+    "Live",
   );
   const helpBtn = h(
     "button",
@@ -150,7 +158,7 @@ async function boot() {
       "div",
       { class: "topbar-right" },
       h("span", { class: "topbar-copy", title: `${appInfo.name} v${appInfo.version}` }, appInfo.copyright),
-      h("span", { class: "live-pill", title: "Live folder watch active" }, h("span", { class: "live-dot" }), "Live"),
+      livePill,
       cacheBtn,
       themeBtn,
       helpBtn,
@@ -185,10 +193,15 @@ async function boot() {
   async function handleExport(format, entries) {
     const list = entries?.length ? entries : browser?.getSelectedMedia() || [];
     if (!list.length) return;
+    const expandedPaths = [];
+    for (const e of list) {
+      if (e.isSeq && e.seqMembers?.length) expandedPaths.push(...e.seqMembers);
+      else expandedPaths.push(e.path);
+    }
     const defaultName =
-      list.length === 1
+      expandedPaths.length === 1
         ? `${list[0].name}.metadata.${format}`
-        : `mediaxray_export_${list.length}_files.${format}`;
+        : `mediaxray_export_${expandedPaths.length}_files.${format}`;
     const outPath = await invoke("pick_save_file", {
       defaultName,
       initialDir: appState.cwd,
@@ -198,11 +211,11 @@ async function boot() {
     if (!outPath) return;
     try {
       await invoke("export_metadata", {
-        paths: list.map((e) => e.path),
+        paths: expandedPaths,
         outputPath: outPath,
         format,
       });
-      showToast(`Exported ${list.length} item${list.length === 1 ? "" : "s"} to ${format.toUpperCase()}`, "ok");
+      showToast(`Exported ${expandedPaths.length} item${expandedPaths.length === 1 ? "" : "s"} to ${format.toUpperCase()}`, "ok");
     } catch (err) {
       showToast(String(err), "err");
     }
@@ -267,6 +280,9 @@ async function boot() {
         fwdBtn.disabled = !nav.canForward;
         upBtn.disabled = !nav.canUp;
       },
+      onWatchState: (active) => {
+        livePill.style.display = active ? "" : "none";
+      },
       onSelectionChanged,
       onOpenLightbox: () => preview.openLightbox(),
       onJumpToEditTab: () => inspector.switchToTab("edit"),
@@ -297,11 +313,16 @@ async function boot() {
       // It's a directory!
       browser.navigate(first, true);
     } catch {
-      // It's a file — open its parent directory
+      // It's a file — open its parent directory AND select the dropped file!
       const p = parentDir(first);
-      if (p) browser.navigate(p, true);
+      if (p) browser.navigate(p, true, { selectPath: first });
     }
   });
+
+  function isModalOpen() {
+    const mr = document.getElementById("modal-root");
+    return Boolean(mr && mr.childElementCount > 0);
+  }
 
   // ── Global Keyboard Shortcuts (lightning-fast file browsing) ──
   document.addEventListener("keydown", async (e) => {
@@ -309,18 +330,21 @@ async function boot() {
     const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      if (isModalOpen()) return;
       e.preventDefault();
       browser.focusSearch();
       return;
     }
 
     if (e.key === "F5") {
+      if (isModalOpen()) return;
       e.preventDefault();
       browser.refresh();
       return;
     }
 
     if (e.key === "Escape") {
+      if (isModalOpen()) return; // Let active modal close itself cleanly
       if (preview.closeLightbox()) return;
       if (inInput) {
         document.activeElement.blur();
@@ -330,7 +354,7 @@ async function boot() {
       return;
     }
 
-    if (inInput || preview.isLightboxOpen()) return;
+    if (inInput || preview.isLightboxOpen() || isModalOpen()) return;
 
     if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
       e.preventDefault();

@@ -43,42 +43,46 @@ pub fn parse_xmp_xml(xml: &str) -> ParsedXmp {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
-    let mut stack: Vec<String> = Vec::new();
-    let mut text_buf = String::new();
-    let mut current_prop: Option<String> = None;
-    let mut in_li = false;
+    // Stack of open XML elements: (tag_name, accumulated_text, is_container_tag)
+    let mut stack: Vec<(String, String, bool)> = Vec::new();
     let mut buf = Vec::new();
+
+    let is_container = |name: &str| {
+        matches!(
+            name,
+            "x:xmpmeta" | "rdf:RDF" | "rdf:Description" | "rdf:Seq" | "rdf:Bag" | "rdf:Alt"
+        )
+    };
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                // Collect attributes on rdf:Description or other elements (skip xmlns/rdf:about)
+                // Collect attributes on rdf:Description or other elements (skip xmlns/rdf:about/rdf:parseType)
                 for attr in e.attributes().flatten() {
                     let k = String::from_utf8_lossy(attr.key.as_ref()).to_string();
-                    if k.starts_with("xmlns") || k == "rdf:about" || k == "xml:lang" {
+                    if k.starts_with("xmlns")
+                        || k == "rdf:about"
+                        || k == "xml:lang"
+                        || k == "rdf:parseType"
+                    {
                         continue;
                     }
                     if let Ok(v) = attr.unescape_value() {
                         push_prop(&mut parsed.properties, k, v.to_string());
                     }
                 }
-                if name == "rdf:li" {
-                    in_li = true;
-                    text_buf.clear();
-                } else if !matches!(
-                    name.as_str(),
-                    "x:xmpmeta" | "rdf:RDF" | "rdf:Description" | "rdf:Seq" | "rdf:Bag" | "rdf:Alt"
-                ) {
-                    current_prop = Some(clean_tag(&name));
-                    text_buf.clear();
-                }
-                stack.push(name);
+                let cont = is_container(&name);
+                stack.push((clean_tag(&name), String::new(), cont));
             }
             Ok(Event::Empty(ref e)) => {
                 for attr in e.attributes().flatten() {
                     let k = String::from_utf8_lossy(attr.key.as_ref()).to_string();
-                    if k.starts_with("xmlns") || k == "rdf:about" || k == "xml:lang" {
+                    if k.starts_with("xmlns")
+                        || k == "rdf:about"
+                        || k == "xml:lang"
+                        || k == "rdf:parseType"
+                    {
                         continue;
                     }
                     if let Ok(v) = attr.unescape_value() {
@@ -87,29 +91,34 @@ pub fn parse_xmp_xml(xml: &str) -> ParsedXmp {
                 }
             }
             Ok(Event::Text(ref e)) => {
-                if let Ok(t) = e.unescape() {
-                    text_buf.push_str(&t);
+                if let Some(top) = stack.last_mut() {
+                    if let Ok(t) = e.unescape() {
+                        top.1.push_str(&t);
+                    }
                 }
             }
             Ok(Event::CData(ref e)) => {
-                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+                if let Some(top) = stack.last_mut() {
+                    top.1.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
             }
             Ok(Event::End(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if name == "rdf:li" {
-                    if let Some(ref prop) = current_prop {
-                        push_prop(&mut parsed.properties, prop.clone(), text_buf.clone());
+                let end_name = clean_tag(&String::from_utf8_lossy(e.name().as_ref()));
+                if let Some((name, text_val, cont)) = stack.pop() {
+                    let trimmed = text_val.trim();
+                    if !trimmed.is_empty() {
+                        if name == "rdf:li" {
+                            // Attribute `rdf:li` text to nearest enclosing non-container property
+                            if let Some((parent_prop, _, _)) =
+                                stack.iter().rev().find(|(n, _, c)| !c && n != "rdf:li")
+                            {
+                                push_prop(&mut parsed.properties, parent_prop.clone(), trimmed.to_string());
+                            }
+                        } else if !cont && name == end_name {
+                            push_prop(&mut parsed.properties, name, trimmed.to_string());
+                        }
                     }
-                    in_li = false;
-                    text_buf.clear();
-                } else if current_prop.as_deref() == Some(name.as_str()) {
-                    if !in_li && !text_buf.trim().is_empty() {
-                        push_prop(&mut parsed.properties, name.clone(), text_buf.clone());
-                    }
-                    current_prop = None;
-                    text_buf.clear();
                 }
-                stack.pop();
             }
             Ok(Event::Eof) => break,
             Err(_) => break,

@@ -4,12 +4,18 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 
 pub struct FolderWatcherState {
     inner: Mutex<Option<ActiveWatcher>>,
     generation: Arc<AtomicU64>,
+}
+
+impl Default for FolderWatcherState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 struct ActiveWatcher {
@@ -45,7 +51,6 @@ pub fn watch_folder(
         return Ok(());
     }
 
-    let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10)));
     let pending = Arc::new(Mutex::new(false));
     let app_clone = app.clone();
     let dir_label = dir_str.clone();
@@ -84,7 +89,6 @@ pub fn watch_folder(
             let app2 = app_clone.clone();
             let dir2 = dir_label.clone();
             let pend2 = Arc::clone(&pending);
-            let last2 = Arc::clone(&last_emit);
             let gen2 = Arc::clone(&gen_ref);
 
             std::thread::spawn(move || {
@@ -94,9 +98,6 @@ pub fn watch_folder(
                 }
                 if let Ok(mut p) = pend2.lock() {
                     *p = false;
-                }
-                if let Ok(mut l) = last2.lock() {
-                    *l = Instant::now();
                 }
                 let _ = app2.emit("folder-changed", dir2);
             });

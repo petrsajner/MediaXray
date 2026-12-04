@@ -171,6 +171,14 @@ fn decode_entry_value(
     }
 
     match typ {
+        1 => {
+            if count == 1 {
+                Some(raw[0].to_string())
+            } else {
+                let vals: Vec<String> = raw.iter().take(8).map(|b| b.to_string()).collect();
+                Some(vals.join(", "))
+            }
+        }
         2 => {
             let s = String::from_utf8_lossy(raw)
                 .trim_end_matches('\0')
@@ -180,7 +188,33 @@ fn decode_entry_value(
         }
         3 => {
             if count == 1 {
-                Some(read_u16(raw, 0, le)?.to_string())
+                let v = read_u16(raw, 0, le)?;
+                if tag == 0x0112 {
+                    let desc = match v {
+                        1 => "Normal",
+                        2 => "Mirror horizontal",
+                        3 => "Rotate 180°",
+                        4 => "Mirror vertical",
+                        5 => "Mirror horizontal + Rotate 270°",
+                        6 => "Rotate 90° CW",
+                        7 => "Mirror horizontal + Rotate 90°",
+                        8 => "Rotate 270° CW",
+                        _ => "",
+                    };
+                    if desc.is_empty() {
+                        Some(v.to_string())
+                    } else {
+                        Some(format!("{v} ({desc})"))
+                    }
+                } else if tag == 0xA001 {
+                    match v {
+                        1 => Some("1 (sRGB)".to_string()),
+                        65535 => Some("Uncalibrated".to_string()),
+                        _ => Some(v.to_string()),
+                    }
+                } else {
+                    Some(v.to_string())
+                }
             } else {
                 let vals: Vec<String> = (0..count.min(8) as usize)
                     .filter_map(|i| read_u16(raw, i * 2, le).map(|v| v.to_string()))
@@ -232,6 +266,109 @@ fn decode_entry_value(
     }
 }
 
+fn read_rational_f64(tiff: &[u8], off: usize, le: bool) -> Option<f64> {
+    let num = read_u32(tiff, off, le)? as f64;
+    let den = read_u32(tiff, off + 4, le)? as f64;
+    if den == 0.0 { None } else { Some(num / den) }
+}
+
+fn parse_gps_ifd(tiff: &[u8], ifd_off: usize, le: bool, out: &mut BTreeMap<String, String>) {
+    let Some(count) = read_u16(tiff, ifd_off, le) else {
+        return;
+    };
+    let mut lat_ref = String::new();
+    let mut lon_ref = String::new();
+    let mut lat_dms: Option<(f64, f64, f64)> = None;
+    let mut lon_dms: Option<(f64, f64, f64)> = None;
+    let mut alt_ref: u8 = 0;
+    let mut alt_val: Option<f64> = None;
+
+    for i in 0..(count as usize).min(64) {
+        let entry = ifd_off + 2 + i * 12;
+        if entry + 12 > tiff.len() {
+            break;
+        }
+        let Some(tag) = read_u16(tiff, entry, le) else {
+            continue;
+        };
+        let Some(typ) = read_u16(tiff, entry + 2, le) else {
+            continue;
+        };
+        let Some(cnt) = read_u32(tiff, entry + 4, le) else {
+            continue;
+        };
+        let val_bytes = &tiff[entry + 8..entry + 12];
+        match tag {
+            0x0001 if typ == 2 => {
+                if let Some(s) = decode_entry_value(tiff, tag, typ, cnt, val_bytes, le) {
+                    lat_ref = s;
+                }
+            }
+            0x0003 if typ == 2 => {
+                if let Some(s) = decode_entry_value(tiff, tag, typ, cnt, val_bytes, le) {
+                    lon_ref = s;
+                }
+            }
+            0x0002 | 0x0004 if typ == 5 && cnt >= 3 => {
+                if let Some(off) = read_u32(val_bytes, 0, le).map(|v| v as usize) {
+                    if let (Some(d), Some(m), Some(s)) = (
+                        read_rational_f64(tiff, off, le),
+                        read_rational_f64(tiff, off + 8, le),
+                        read_rational_f64(tiff, off + 16, le),
+                    ) {
+                        if tag == 0x0002 {
+                            lat_dms = Some((d, m, s));
+                        } else {
+                            lon_dms = Some((d, m, s));
+                        }
+                    }
+                }
+            }
+            0x0005 if typ == 1 && cnt >= 1 => {
+                alt_ref = val_bytes[0];
+            }
+            0x0006 if typ == 5 && cnt >= 1 => {
+                if let Some(off) = read_u32(val_bytes, 0, le).map(|v| v as usize) {
+                    alt_val = read_rational_f64(tiff, off, le);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut dec_lat = None;
+    let mut dec_lon = None;
+    if let Some((d, m, s)) = lat_dms {
+        let mut dd = d + m / 60.0 + s / 3600.0;
+        if lat_ref.eq_ignore_ascii_case("S") {
+            dd = -dd;
+        }
+        dec_lat = Some(dd);
+        out.insert(
+            "GPSLatitude".to_string(),
+            format!("{:.6}° {}", dd.abs(), if dd < 0.0 { "S" } else { "N" }),
+        );
+    }
+    if let Some((d, m, s)) = lon_dms {
+        let mut dd = d + m / 60.0 + s / 3600.0;
+        if lon_ref.eq_ignore_ascii_case("W") {
+            dd = -dd;
+        }
+        dec_lon = Some(dd);
+        out.insert(
+            "GPSLongitude".to_string(),
+            format!("{:.6}° {}", dd.abs(), if dd < 0.0 { "W" } else { "E" }),
+        );
+    }
+    if let (Some(la), Some(lo)) = (dec_lat, dec_lon) {
+        out.insert("GPSCoordinates".to_string(), format!("{la:.6}, {lo:.6}"));
+    }
+    if let Some(a) = alt_val {
+        let signed = if alt_ref == 1 { -a } else { a };
+        out.insert("GPSAltitude".to_string(), format!("{signed:.1} m"));
+    }
+}
+
 fn parse_ifd(
     tiff: &[u8],
     ifd_off: usize,
@@ -239,6 +376,7 @@ fn parse_ifd(
     is_exif_sub: bool,
     out: &mut BTreeMap<String, String>,
     exif_ptr: &mut Option<usize>,
+    gps_ptr: &mut Option<usize>,
 ) {
     let Some(count) = read_u16(tiff, ifd_off, le) else {
         return;
@@ -263,6 +401,12 @@ fn parse_ifd(
         if !is_exif_sub && tag == 0x8769 {
             if let Some(sub_off) = read_u32(val_bytes, 0, le) {
                 *exif_ptr = Some(sub_off as usize);
+            }
+            continue;
+        }
+        if !is_exif_sub && tag == 0x8825 {
+            if let Some(sub_off) = read_u32(val_bytes, 0, le) {
+                *gps_ptr = Some(sub_off as usize);
             }
             continue;
         }
@@ -314,10 +458,15 @@ pub fn parse_exif_block(data: &[u8]) -> BTreeMap<String, String> {
         return out;
     };
     let mut exif_sub = None;
-    parse_ifd(tiff, ifd0 as usize, le, false, &mut out, &mut exif_sub);
+    let mut gps_sub = None;
+    parse_ifd(tiff, ifd0 as usize, le, false, &mut out, &mut exif_sub, &mut gps_sub);
     if let Some(sub_off) = exif_sub {
-        let mut unused = None;
-        parse_ifd(tiff, sub_off, le, true, &mut out, &mut unused);
+        let mut unused1 = None;
+        let mut unused2 = None;
+        parse_ifd(tiff, sub_off, le, true, &mut out, &mut unused1, &mut unused2);
+    }
+    if let Some(g_off) = gps_sub {
+        parse_gps_ifd(tiff, g_off, le, &mut out);
     }
     out
 }

@@ -1,4 +1,4 @@
-use crate::ffmpeg::{ffmpeg_path, hidden_command};
+use crate::ffmpeg::{ffmpeg_path, ffprobe_json, hidden_command};
 use crate::formats::ext_lower;
 use crate::metadata::exif::{build_orientation_tiff, read_tiff_orientation};
 use crate::metadata::mp4_mkv::{matroska_has_alpha, XMP_UUID};
@@ -9,6 +9,50 @@ use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    OnceLock,
+};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static SVG_RE_META: OnceLock<Regex> = OnceLock::new();
+static SVG_RE_COMMENT: OnceLock<Regex> = OnceLock::new();
+static SVG_RE_OPEN: OnceLock<Regex> = OnceLock::new();
+
+fn next_tmp_path(parent: &Path, stem: &str, ext: &str) -> PathBuf {
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    if ext.is_empty() {
+        parent.join(format!(".{stem}.mxtmp-{pid}-{n}"))
+    } else {
+        parent.join(format!(".{stem}.mxtmp-{pid}-{n}.{ext}"))
+    }
+}
+
+fn sniff_writable_image<'a>(bytes: &[u8], ext: &'a str) -> Option<&'a str> {
+    if bytes.len() >= 8 && bytes[..8] == PNG_SIG {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("jpg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if bytes.len() >= 6 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        return Some("gif");
+    }
+    let head = &bytes[..bytes.len().min(256)];
+    let txt = String::from_utf8_lossy(head);
+    let trimmed = txt.trim_start_matches('\u{FEFF}').trim_start();
+    if trimmed.starts_with("<svg") || (ext == "svg" && trimmed.starts_with("<?xml")) {
+        return Some("svg");
+    }
+    match ext {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" => Some(ext),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,7 +110,7 @@ fn png_xmp_chunk(xmp: &str) -> Vec<u8> {
     png_chunk(b"iTXt", &data)
 }
 
-/// Whitelist PNG chunks matching Vividia's `sanitize.mjs` (`PNG_KEEP`).
+/// Whitelist PNG chunks matching Vividia's `sanitize.mjs` (`PNG_KEEP`), plus APNG animation chunks.
 fn is_png_keep_chunk(kind: &[u8]) -> bool {
     matches!(
         kind,
@@ -84,6 +128,9 @@ fn is_png_keep_chunk(kind: &[u8]) -> bool {
             | b"mDCv"
             | b"cLLi"
             | b"pHYs"
+            | b"acTL"
+            | b"fcTL"
+            | b"fdAT"
     )
 }
 
@@ -96,6 +143,7 @@ fn rewrite_png(bytes: &[u8], mode: Option<CleanMode>, new_xmp: Option<&str>) -> 
         return Err("Not a valid PNG file".to_string());
     }
     let mut removed = Vec::new();
+    let mut orientation = 1u16;
     let mut kept_chunks: Vec<([u8; 4], Vec<u8>)> = Vec::new();
     let mut off = 8usize;
 
@@ -108,12 +156,16 @@ fn rewrite_png(bytes: &[u8], mode: Option<CleanMode>, new_xmp: Option<&str>) -> 
             break;
         }
         let data = &bytes[off + 8..off + 8 + len];
-        let is_xmp = &kind == b"iTXt" && data.starts_with(b"XML:com.adobe.xmp\0");
+        if &kind == b"eXIf" {
+            orientation = read_tiff_orientation(data);
+        }
+        let is_xmp = matches!(&kind, b"iTXt" | b"tEXt" | b"zTXt")
+            && data.starts_with(b"XML:com.adobe.xmp\0");
 
         let keep = match mode {
             Some(CleanMode::Bare) => is_png_keep_chunk(&kind),
             Some(CleanMode::KeepXmp) => is_png_keep_chunk(&kind) || (is_xmp && new_xmp.is_none()),
-            None => !is_xmp, // Editing XMP replaces existing XMP chunk only
+            None => !is_xmp, // Editing XMP replaces existing XMP chunk (iTXt/tEXt/zTXt)
         };
 
         if keep {
@@ -138,7 +190,7 @@ fn rewrite_png(bytes: &[u8], mode: Option<CleanMode>, new_xmp: Option<&str>) -> 
     let mut out = Vec::with_capacity(bytes.len() + 2048);
     out.extend_from_slice(&PNG_SIG);
 
-    // Insert new XMP right after IHDR + color chunks
+    // Insert orientation eXIf (if rotated) and new XMP right after IHDR + color chunks
     let mut insert_at = 1usize;
     while insert_at < kept_chunks.len() && is_png_color_chunk(&kept_chunks[insert_at].0) {
         insert_at += 1;
@@ -146,6 +198,9 @@ fn rewrite_png(bytes: &[u8], mode: Option<CleanMode>, new_xmp: Option<&str>) -> 
 
     for (idx, (_, raw)) in kept_chunks.iter().enumerate() {
         if idx == insert_at {
+            if matches!(mode, Some(CleanMode::Bare) | Some(CleanMode::KeepXmp)) && orientation != 1 {
+                out.extend_from_slice(&png_chunk(b"eXIf", &build_orientation_tiff(orientation)));
+            }
             if let Some(xmp) = new_xmp {
                 out.extend_from_slice(&png_xmp_chunk(xmp));
             }
@@ -494,8 +549,9 @@ fn rewrite_gif(bytes: &[u8], mode: Option<CleanMode>, new_xmp: Option<&str>) -> 
 fn rewrite_svg(bytes: &[u8], mode: Option<CleanMode>, new_xmp: Option<&str>) -> Result<(Vec<u8>, Vec<String>), String> {
     let mut text = String::from_utf8_lossy(bytes).to_string();
     let mut removed = Vec::new();
-    let re_meta = Regex::new(r"(?is)<metadata\b[^>]*?(?:/>|>[\s\S]*?</metadata\s*>)").unwrap();
-    let re_comment = Regex::new(r"(?s)<!--[\s\S]*?-->").unwrap();
+    let re_meta = SVG_RE_META
+        .get_or_init(|| Regex::new(r"(?is)<metadata\b[^>]*?(?:/>|>[\s\S]*?</metadata\s*>)").unwrap());
+    let re_comment = SVG_RE_COMMENT.get_or_init(|| Regex::new(r"(?s)<!--[\s\S]*?-->").unwrap());
 
     match mode {
         Some(CleanMode::Bare) => {
@@ -525,7 +581,7 @@ fn rewrite_svg(bytes: &[u8], mode: Option<CleanMode>, new_xmp: Option<&str>) -> 
     }
 
     if let Some(xmp) = new_xmp {
-        let re_svg = Regex::new(r"(?is)<svg\b[^>]*>").unwrap();
+        let re_svg = SVG_RE_OPEN.get_or_init(|| Regex::new(r"(?is)<svg\b[^>]*>").unwrap());
         let m = re_svg
             .find(&text)
             .ok_or_else(|| "SVG has no <svg> opening element".to_string())?;
@@ -578,7 +634,12 @@ fn zero_quicktime_times_in_moov(moov: &mut [u8]) {
     }
 }
 
-fn embed_mp4_or_mov_xmp_inplace(file_path: &Path, xmp: Option<&str>, zero_times: bool) -> Result<Vec<String>, String> {
+fn embed_mp4_or_mov_xmp_inplace(
+    file_path: &Path,
+    xmp: Option<&str>,
+    zero_times: bool,
+    strip_all_meta: bool,
+) -> Result<Vec<String>, String> {
     let mut f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -621,9 +682,19 @@ fn embed_mp4_or_mov_xmp_inplace(file_path: &Path, xmp: Option<&str>, zero_times:
         at += sz;
     }
 
-    // Neutralize any top-level private uuid / meta / udta boxes (C2PA / old XMP)
+    // In Clean mode neutralize all top-level uuid / meta / udta boxes; in Edit mode only replace existing XMP uuid boxes
     for &(kind, start, hdr, sz) in boxes.iter().rev() {
-        if &kind == b"uuid" || &kind == b"meta" || &kind == b"udta" {
+        let should_neutralize = if strip_all_meta {
+            &kind == b"uuid" || &kind == b"meta" || &kind == b"udta"
+        } else if &kind == b"uuid" && sz >= hdr + 16 {
+            let mut uuid = [0u8; 16];
+            f.seek(SeekFrom::Start(start + hdr)).is_ok()
+                && f.read_exact(&mut uuid).is_ok()
+                && uuid == XMP_UUID
+        } else {
+            false
+        };
+        if should_neutralize {
             removed.push(format!("{} ({sz} B)", String::from_utf8_lossy(&kind)));
             if start + sz == file_len {
                 f.set_len(start).map_err(|e| e.to_string())?;
@@ -759,49 +830,81 @@ fn make_output_path(source: &Path, suffix: &str, overwrite: bool) -> PathBuf {
     cand
 }
 
-fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("out");
-    let tmp = parent.join(format!(".{name}.mxtmp-{}", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("Failed to write temp file: {e}"))?;
+fn commit_temp_file(tmp: &Path, target: &Path) -> Result<(), String> {
     if target.exists() {
-        // On Windows std::fs::rename fails if target exists in some cases; try replace with retry
+        // On Windows std::fs::rename can fail if target exists or is briefly locked; retry safely without deleting target first
         for attempt in 0..8 {
-            if std::fs::rename(&tmp, target).is_ok() {
+            if std::fs::rename(tmp, target).is_ok() {
                 return Ok(());
             }
-            if std::fs::copy(&tmp, target).is_ok() {
-                let _ = std::fs::remove_file(&tmp);
+            if std::fs::copy(tmp, target).is_ok() {
+                let _ = std::fs::remove_file(tmp);
                 return Ok(());
             }
             if attempt < 7 {
                 std::thread::sleep(std::time::Duration::from_millis(80));
             }
         }
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp);
         return Err("Failed to replace target file (file may be open in another app)".to_string());
     }
-    std::fs::rename(&tmp, target).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
+    std::fs::rename(tmp, target).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
         format!("Failed to commit output file: {e}")
     })
+}
+
+fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("out");
+    let tmp = next_tmp_path(parent, name, "");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("Failed to write temp file: {e}"))?;
+    commit_temp_file(&tmp, target)
+}
+
+fn extract_source_timecode(source: &Path) -> Option<String> {
+    let val = ffprobe_json(source).ok()?;
+    if let Some(tc) = val
+        .get("format")
+        .and_then(|f| f.get("tags"))
+        .and_then(|t| t.as_object())
+        .and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("timecode"))
+                .and_then(|(_, v)| v.as_str())
+        })
+    {
+        if !tc.trim().is_empty() {
+            return Some(tc.trim().to_string());
+        }
+    }
+    if let Some(streams) = val.get("streams").and_then(|s| s.as_array()) {
+        for s in streams {
+            if let Some(tc) = s
+                .get("tags")
+                .and_then(|t| t.as_object())
+                .and_then(|m| {
+                    m.iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("timecode"))
+                        .and_then(|(_, v)| v.as_str())
+                })
+            {
+                if !tc.trim().is_empty() {
+                    return Some(tc.trim().to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn run_ffmpeg_remux(source: &Path, target: &Path, ext: &str, mode: CleanMode, xmp: Option<&str>) -> Result<Vec<String>, String> {
     let bin = ffmpeg_path().ok_or_else(|| "FFmpeg not found in PATH".to_string())?;
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_name = format!(
-        ".mxtmp-{}-{}.{ext}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    );
-    let tmp = parent.join(tmp_name);
+    let tmp = next_tmp_path(parent, "remux", ext);
 
     let mut args: Vec<String> = vec![
         "-y".into(),
@@ -815,6 +918,7 @@ fn run_ffmpeg_remux(source: &Path, target: &Path, ext: &str, mode: CleanMode, xm
     match ext {
         "mp4" | "m4v" | "mov" => {
             let is_mov = ext == "mov";
+            let source_tc = extract_source_timecode(source);
             args.extend([
                 "-map".into(),
                 "0:v?".into(),
@@ -835,6 +939,9 @@ fn run_ffmpeg_remux(source: &Path, target: &Path, ext: &str, mode: CleanMode, xm
                     "+faststart".into()
                 },
             ]);
+            if let Some(tc) = source_tc {
+                args.extend(["-metadata".into(), format!("timecode={tc}")]);
+            }
         }
         "webm" | "mkv" => {
             let has_alpha = matroska_has_alpha(source);
@@ -906,22 +1013,11 @@ fn run_ffmpeg_remux(source: &Path, target: &Path, ext: &str, mode: CleanMode, xm
 
     let mut removed = vec!["container metadata & chapters".to_string()];
     if matches!(ext, "mp4" | "m4v" | "mov") {
-        let extra = embed_mp4_or_mov_xmp_inplace(&tmp, xmp, mode == CleanMode::Bare)?;
+        let extra = embed_mp4_or_mov_xmp_inplace(&tmp, xmp, mode == CleanMode::Bare, true)?;
         removed.extend(extra);
     }
 
-    if target.exists() {
-        if std::fs::rename(&tmp, target).is_err() {
-            std::fs::copy(&tmp, target).map_err(|e| format!("Commit remuxed file failed: {e}"))?;
-            let _ = std::fs::remove_file(&tmp);
-        }
-    } else {
-        std::fs::rename(&tmp, target).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("Commit remuxed file failed: {e}")
-        })?;
-    }
-
+    commit_temp_file(&tmp, target)?;
     Ok(removed)
 }
 
@@ -945,35 +1041,41 @@ pub fn clean_media_file(
     let target = make_output_path(&source, suffix, overwrite);
 
     let (removed, note) = match ext.as_str() {
-        "png" => {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" => {
             let bytes = std::fs::read(&source).map_err(|e| e.to_string())?;
-            let (out, rem) = rewrite_png(&bytes, Some(mode), None)?;
-            atomic_write(&target, &out)?;
-            (rem, "Lossless PNG chunk rewrite (pixels & color/HDR untouched)".to_string())
-        }
-        "jpg" | "jpeg" => {
-            let bytes = std::fs::read(&source).map_err(|e| e.to_string())?;
-            let (out, rem) = rewrite_jpeg(&bytes, Some(mode), None)?;
-            atomic_write(&target, &out)?;
-            (rem, "Lossless JPEG segment rewrite (pixels, ICC & orientation preserved)".to_string())
-        }
-        "webp" => {
-            let bytes = std::fs::read(&source).map_err(|e| e.to_string())?;
-            let (out, rem) = rewrite_webp(&bytes, Some(mode), None)?;
-            atomic_write(&target, &out)?;
-            (rem, "Lossless WebP RIFF rewrite (pixels & orientation preserved)".to_string())
-        }
-        "gif" => {
-            let bytes = std::fs::read(&source).map_err(|e| e.to_string())?;
-            let (out, rem) = rewrite_gif(&bytes, Some(mode), None)?;
-            atomic_write(&target, &out)?;
-            (rem, "Lossless GIF block rewrite (all animation frames preserved)".to_string())
-        }
-        "svg" => {
-            let bytes = std::fs::read(&source).map_err(|e| e.to_string())?;
-            let (out, rem) = rewrite_svg(&bytes, Some(mode), None)?;
-            atomic_write(&target, &out)?;
-            (rem, "SVG metadata/comments cleaned".to_string())
+            let real_fmt = sniff_writable_image(&bytes, &ext).unwrap_or(ext.as_str());
+            match real_fmt {
+                "png" => {
+                    let (out, rem) = rewrite_png(&bytes, Some(mode), None)?;
+                    atomic_write(&target, &out)?;
+                    (rem, "Lossless PNG chunk rewrite (pixels, APNG, orientation & color/HDR untouched)".to_string())
+                }
+                "jpg" | "jpeg" => {
+                    let (out, rem) = rewrite_jpeg(&bytes, Some(mode), None)?;
+                    atomic_write(&target, &out)?;
+                    (rem, "Lossless JPEG segment rewrite (pixels, ICC & orientation preserved)".to_string())
+                }
+                "webp" => {
+                    let (out, rem) = rewrite_webp(&bytes, Some(mode), None)?;
+                    atomic_write(&target, &out)?;
+                    (rem, "Lossless WebP RIFF rewrite (pixels & orientation preserved)".to_string())
+                }
+                "gif" => {
+                    let (out, rem) = rewrite_gif(&bytes, Some(mode), None)?;
+                    atomic_write(&target, &out)?;
+                    (rem, "Lossless GIF block rewrite (all animation frames preserved)".to_string())
+                }
+                "svg" => {
+                    let (out, rem) = rewrite_svg(&bytes, Some(mode), None)?;
+                    atomic_write(&target, &out)?;
+                    (rem, "SVG metadata/comments cleaned".to_string())
+                }
+                _ => {
+                    return Err(format!(
+                        "Lossless metadata cleaning is not yet supported for .{ext} files."
+                    ));
+                }
+            }
         }
         "mp4" | "m4v" | "mov" => {
             let keep = if mode == CleanMode::KeepXmp {
@@ -982,7 +1084,7 @@ pub fn clean_media_file(
                 None
             };
             let rem = run_ffmpeg_remux(&source, &target, &ext, mode, keep)?;
-            (rem, "Lossless stream-copy remux (zero re-encoding, C2PA/provider boxes stripped)".to_string())
+            (rem, "Lossless stream-copy remux (zero re-encoding, C2PA/provider boxes stripped, timecode preserved)".to_string())
         }
         "webm" | "mkv" | "avi" | "mp3" | "wav" | "m4a" | "aac" | "flac" | "ogg" | "opus" => {
             let rem = run_ffmpeg_remux(&source, &target, &ext, mode, None)?;
@@ -1019,49 +1121,64 @@ pub fn edit_media_file(
     let xmp = build_xmp_packet(meta);
 
     let (removed, note) = match ext.as_str() {
-        "png" => {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" => {
             let bytes = std::fs::read(&source).map_err(|e| e.to_string())?;
-            let (out, rem) = rewrite_png(&bytes, None, Some(&xmp))?;
-            atomic_write(&target, &out)?;
-            (rem, "Losslessly updated XMP iTXt packet in PNG".to_string())
-        }
-        "jpg" | "jpeg" => {
-            let bytes = std::fs::read(&source).map_err(|e| e.to_string())?;
-            let (out, rem) = rewrite_jpeg(&bytes, None, Some(&xmp))?;
-            atomic_write(&target, &out)?;
-            (rem, "Losslessly updated XMP APP1 segment in JPEG".to_string())
-        }
-        "webp" => {
-            let bytes = std::fs::read(&source).map_err(|e| e.to_string())?;
-            let (out, rem) = rewrite_webp(&bytes, None, Some(&xmp))?;
-            atomic_write(&target, &out)?;
-            (rem, "Losslessly updated XMP chunk in WebP".to_string())
-        }
-        "gif" => {
-            let bytes = std::fs::read(&source).map_err(|e| e.to_string())?;
-            let (out, rem) = rewrite_gif(&bytes, None, Some(&xmp))?;
-            atomic_write(&target, &out)?;
-            (rem, "Losslessly updated XMP application extension in GIF".to_string())
-        }
-        "svg" => {
-            let bytes = std::fs::read(&source).map_err(|e| e.to_string())?;
-            let (out, rem) = rewrite_svg(&bytes, None, Some(&xmp))?;
-            atomic_write(&target, &out)?;
-            (rem, "Updated <metadata> XMP block in SVG".to_string())
+            let real_fmt = sniff_writable_image(&bytes, &ext).unwrap_or(ext.as_str());
+            match real_fmt {
+                "png" => {
+                    let (out, rem) = rewrite_png(&bytes, None, Some(&xmp))?;
+                    atomic_write(&target, &out)?;
+                    (rem, "Losslessly updated XMP iTXt packet in PNG".to_string())
+                }
+                "jpg" | "jpeg" => {
+                    let (out, rem) = rewrite_jpeg(&bytes, None, Some(&xmp))?;
+                    atomic_write(&target, &out)?;
+                    (rem, "Losslessly updated XMP APP1 segment in JPEG".to_string())
+                }
+                "webp" => {
+                    let (out, rem) = rewrite_webp(&bytes, None, Some(&xmp))?;
+                    atomic_write(&target, &out)?;
+                    (rem, "Losslessly updated XMP chunk in WebP".to_string())
+                }
+                "gif" => {
+                    let (out, rem) = rewrite_gif(&bytes, None, Some(&xmp))?;
+                    atomic_write(&target, &out)?;
+                    (rem, "Losslessly updated XMP application extension in GIF".to_string())
+                }
+                "svg" => {
+                    let (out, rem) = rewrite_svg(&bytes, None, Some(&xmp))?;
+                    atomic_write(&target, &out)?;
+                    (rem, "Updated <metadata> XMP block in SVG".to_string())
+                }
+                _ => {
+                    return Err(format!(
+                        "Lossless metadata editing is not supported for .{ext} files."
+                    ));
+                }
+            }
         }
         "mp4" | "m4v" | "mov" => {
-            if !overwrite {
-                std::fs::copy(&source, &target)
-                    .map_err(|e| format!("Failed to copy video for editing: {e}"))?;
-            }
-            let rem = embed_mp4_or_mov_xmp_inplace(&target, Some(&xmp), false)?;
+            // Always edit on a temp copy first so an error/crash never corrupts the original file
+            let parent = target.parent().unwrap_or_else(|| Path::new("."));
+            let tmp = next_tmp_path(parent, "edit", &ext);
+            std::fs::copy(&source, &tmp)
+                .map_err(|e| format!("Failed to copy video for editing: {e}"))?;
+            let rem = match embed_mp4_or_mov_xmp_inplace(&tmp, Some(&xmp), false, false) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            };
+            commit_temp_file(&tmp, &target)?;
             (rem, "Losslessly embedded XMP packet in MP4/MOV without re-encoding".to_string())
         }
         "webm" | "mkv" | "mp3" | "wav" | "m4a" | "flac" | "ogg" | "opus" => {
             // Write standard container comment/description tags via FFmpeg stream-copy
             let bin = ffmpeg_path().ok_or_else(|| "FFmpeg not found in PATH".to_string())?;
             let parent = target.parent().unwrap_or_else(|| Path::new("."));
-            let tmp = parent.join(format!(".mxedit-{}.{ext}", std::process::id()));
+            let tmp = next_tmp_path(parent, "edit", &ext);
+            let has_alpha = matches!(ext.as_str(), "webm" | "mkv") && matroska_has_alpha(&source);
             let mut args = vec![
                 "-y".into(),
                 "-hide_banner".into(),
@@ -1074,6 +1191,9 @@ pub fn edit_media_file(
                 "-c".into(),
                 "copy".into(),
             ];
+            if has_alpha {
+                args.extend(["-metadata:s:v:0".into(), "alpha_mode=1".into()]);
+            }
             if let Some(ref p) = meta.prompt {
                 if !p.trim().is_empty() {
                     args.extend(["-metadata".into(), format!("comment={}", p.trim())]);
@@ -1106,10 +1226,7 @@ pub fn edit_media_file(
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
             }
-            if target.exists() {
-                let _ = std::fs::remove_file(&target);
-            }
-            std::fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
+            commit_temp_file(&tmp, &target)?;
             (Vec::new(), "Losslessly updated container tags via FFmpeg stream-copy".to_string())
         }
         _ => {

@@ -438,7 +438,7 @@ mod tests {
             psd.extend_from_slice(&0u32.to_be_bytes()); // image resources len
             psd.extend_from_slice(&0u32.to_be_bytes()); // layer & mask info len
             psd.extend_from_slice(&0u16.to_be_bytes()); // compression = 0 (raw)
-            psd.extend_from_slice(&vec![140u8; 3 * 8 * 8]); // planar R,G,B
+            psd.extend_from_slice(&[140u8; 3 * 8 * 8]); // planar R,G,B
             std::fs::write(&p_psd, psd).unwrap();
         }
 
@@ -580,6 +580,155 @@ mod tests {
             proxy_meta.technical.video_codec
         );
         assert_eq!(proxy_meta.technical.pixel_format.as_deref(), Some("yuv420p"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_regression_fixes_parsers_and_writers() {
+        let dir = std::env::temp_dir().join("mediaxray_test_regressions");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Prompt mentioning "SynthID" or "c2pa" must NOT trigger false-positive watermark / C2PA warning
+        let fp_png = dir.join("prompt_mentions_c2pa.png");
+        std::fs::write(&fp_png, minimal_1x1_png()).unwrap();
+        let edited_fp = edit_media_file(
+            fp_png.to_str().unwrap(),
+            &EditableMetadata {
+                creator_tool: Some("Vividia".into()),
+                ai_system: Some("FLUX".into()),
+                prompt: Some("clean photo without SynthID or c2pa watermark".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let fp_meta = inspect_file_sync(&edited_fp.output_path, false).unwrap();
+        assert!(!fp_meta.provenance.declares_pixel_watermark, "Prompt text must not false-positive watermark");
+        assert!(!fp_meta.provenance.has_c2pa, "Prompt text must not false-positive C2PA");
+
+        // 2. Modern ComfyUI Flux/Wan split nodes + rgthree Power Lora Loader + bracketed prompt
+        let flux_graph = r#"{
+            "1": { "class_type": "UNETLoader", "inputs": { "unet_name": "flux1-dev-fp8.safetensors" } },
+            "2": { "class_type": "Power Lora Loader (rgthree)", "inputs": {
+                "lora_1": { "on": true, "lora": "cinematic_v2.safetensors", "strength": 0.75 },
+                "lora_2": { "on": false, "lora": "disabled_lora.safetensors", "strength": 1.0 }
+            } },
+            "3": { "class_type": "CLIPTextEncode", "inputs": { "text": "[golden hour:twilight:0.4] moody mountain valley" } },
+            "4": { "class_type": "FluxGuidance", "inputs": { "guidance": 3.5, "conditioning": ["3", 0] } },
+            "5": { "class_type": "BasicGuider", "inputs": { "conditioning": ["4", 0] } },
+            "6": { "class_type": "RandomNoise", "inputs": { "noise_seed": 777123 } },
+            "7": { "class_type": "BasicScheduler", "inputs": { "steps": 28, "scheduler": "simple", "denoise": 1.0 } },
+            "8": { "class_type": "KSamplerSelect", "inputs": { "sampler_name": "euler" } },
+            "9": { "class_type": "SamplerCustomAdvanced", "inputs": { "guider": ["5", 0], "noise": ["6", 0], "sigmas": ["7", 0], "sampler": ["8", 0] } }
+        }"#;
+        let flux_ai = parse_comfyui(Some(flux_graph), None).unwrap();
+        assert_eq!(flux_ai.model.as_deref(), Some("flux1-dev-fp8.safetensors"));
+        assert_eq!(
+            flux_ai.prompt.as_deref(),
+            Some("[golden hour:twilight:0.4] moody mountain valley")
+        );
+        assert_eq!(flux_ai.loras, vec!["cinematic_v2 (0.75)"]);
+        assert!(flux_ai.params.iter().any(|p| p.key == "Seed" && p.value == "777123"));
+        assert!(flux_ai.params.iter().any(|p| p.key == "Steps" && p.value == "28"));
+        assert!(flux_ai.params.iter().any(|p| p.key == "Guidance" && p.value == "3.5"));
+        assert!(flux_ai.params.iter().any(|p| p.key == "Sampler" && p.value == "euler"));
+
+        // Workflow-only fallback (no prompt graph)
+        let wf_only = r#"{
+            "nodes": [
+                { "type": "CheckpointLoaderSimple", "widgets_values": ["sdxl_base.safetensors"] },
+                { "type": "CLIPTextEncode", "widgets_values": ["lush botanical conservatory"] }
+            ]
+        }"#;
+        let wf_ai = parse_comfyui(None, Some(wf_only)).unwrap();
+        assert_eq!(wf_ai.model.as_deref(), Some("sdxl_base.safetensors"));
+        assert_eq!(wf_ai.prompt.as_deref(), Some("lush botanical conservatory"));
+
+        // 3. Nested XMP (xmpMM:History) must not clobber surrounding tags
+        let nested_xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+                <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/" xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#" xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/">
+                    <xmp:CreatorTool>Vividia</xmp:CreatorTool>
+                    <xmpMM:History><rdf:Seq><rdf:li rdf:parseType="Resource"><stEvt:action>saved</stEvt:action></rdf:li></rdf:Seq></xmpMM:History>
+                    <Iptc4xmpExt:AISystemUsed>Veo 3</Iptc4xmpExt:AISystemUsed>
+                </rdf:Description>
+            </rdf:RDF>
+        </x:xmpmeta>"#;
+        let px = parse_xmp_xml(nested_xmp);
+        assert_eq!(px.creator_tool.as_deref(), Some("Vividia"));
+        assert_eq!(px.ai_system_used.as_deref(), Some("Veo 3"));
+        assert_eq!(
+            px.properties.get("stEvt:action").and_then(|v| v.first()).map(String::as_str),
+            Some("saved")
+        );
+
+        // 4. Mismatched extension: JPEG saved as .png must clean AND edit cleanly via magic-byte sniffing
+        let fake_png = dir.join("actually_jpeg.png");
+        let rgb = image::RgbImage::from_pixel(4, 4, image::Rgb([90, 140, 210]));
+        rgb.save_with_format(&fake_png, image::ImageFormat::Jpeg).unwrap();
+        let ed_fake = edit_media_file(
+            fake_png.to_str().unwrap(),
+            &EditableMetadata {
+                creator_tool: Some("Vividia".into()),
+                prompt: Some("Mismatched extension test".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let ed_meta = inspect_file_sync(&ed_fake.output_path, false).unwrap();
+        assert_eq!(ed_meta.ai.prompt.as_deref(), Some("Mismatched extension test"));
+        let cl_fake = clean_media_file(&ed_fake.output_path, CleanMode::Bare, false, None).unwrap();
+        assert!(inspect_file_sync(&cl_fake.output_path, false).unwrap().xmp.is_none());
+
+        // 5. WebM edit preserves alpha_mode=1 AND MP4 Bare Clean preserves timecode
+        if let Some(ff) = crate::ffmpeg::ffmpeg_path() {
+            let webm_alpha = dir.join("alpha_edit.webm");
+            let st1 = crate::ffmpeg::hidden_command(ff)
+                .args([
+                    "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=64x48:duration=0.3",
+                    "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+                    "-metadata:s:v:0", "alpha_mode=1",
+                    webm_alpha.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(st1.success());
+
+            let webm_ed = edit_media_file(
+                webm_alpha.to_str().unwrap(),
+                &EditableMetadata {
+                    prompt: Some("Transparent WebM prompt".into()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+            let webm_ed_meta = inspect_file_sync(&webm_ed.output_path, true).unwrap();
+            assert!(webm_ed_meta.technical.has_alpha, "WebM edit must preserve alpha_mode=1");
+
+            let mp4_tc = dir.join("with_tc.mp4");
+            let st2 = crate::ffmpeg::hidden_command(ff)
+                .args([
+                    "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=red:s=96x64:d=0.3",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-metadata", "timecode=01:02:03:04",
+                    "-metadata", "comment=secret leak",
+                    mp4_tc.to_str().unwrap(),
+                ])
+                .status()
+                .unwrap();
+            assert!(st2.success());
+
+            let mp4_cl = clean_media_file(mp4_tc.to_str().unwrap(), CleanMode::Bare, false, None).unwrap();
+            let mp4_cl_meta = inspect_file_sync(&mp4_cl.output_path, true).unwrap();
+            assert_eq!(mp4_cl_meta.technical.timecode.as_deref(), Some("01:02:03:04"));
+            assert!(!mp4_cl_meta.container_tags.contains_key("comment"));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    OnceLock,
+};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -11,6 +14,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 static FFMPEG_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
 static FFPROBE_BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+static PROXY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn find_binary(name: &str) -> Option<PathBuf> {
     let exe_name = if cfg!(windows) {
@@ -19,11 +23,18 @@ fn find_binary(name: &str) -> Option<PathBuf> {
         name.to_string()
     };
 
+    // Check next to executable first (supports standalone bundled ffmpeg/ffprobe sidecars & resources!)
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {
-            let candidate = dir.join(&exe_name);
-            if candidate.is_file() {
-                return Some(candidate);
+            for candidate in [
+                dir.join(&exe_name),
+                dir.join("bin").join(&exe_name),
+                dir.join("resources").join(&exe_name),
+                dir.join("resources").join("bin").join(&exe_name),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -192,7 +203,8 @@ pub fn extract_jpeg_frame(
 /// (Apple ProRes 422/4444, DNxHR/DNxHD, 10-bit HEVC, MKV, AVI, etc.).
 pub fn build_playback_proxy(src: &Path, dst: &Path) -> Result<(), String> {
     let bin = ffmpeg_path().ok_or_else(|| "ffmpeg not found in PATH".to_string())?;
-    let tmp = dst.with_extension("mp4.tmp");
+    let seq = PROXY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dst.with_extension(format!("mp4.{}.{}.tmp", std::process::id(), seq));
     let vf = "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p";
 
     let out = hidden_command(bin)

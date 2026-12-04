@@ -106,7 +106,7 @@ export function showPromptModal({ title, label, initialValue = "", confirmLabel 
   });
 }
 
-export function showShortcutsModal(appInfo = { version: "0.2.0", copyright: "© 2026 Petr Sajner" }) {
+export function showShortcutsModal(appInfo = { version: "0.2.4", copyright: "© 2026 Petr Sajner" }) {
   const root = document.getElementById("modal-root");
   clear(root);
   const close = () => {

@@ -3,24 +3,56 @@ use crate::formats::{
     classify_ext, ext_lower, is_rust_image_decodable, is_webview_native_image, mime_for_ext,
     MediaKind,
 };
-use crate::metadata::exif::read_tiff_orientation;
-use crate::metadata::jpeg::parse_jpeg_bytes;
-use crate::metadata::webp_gif_svg::parse_webp_bytes;
-use image::{DynamicImage, ImageReader};
+use crate::metadata::MetadataCacheState;
+use image::{DynamicImage, ImageDecoder, ImageReader};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex, OnceLock,
+};
 use tauri::http::{header, Request, Response, StatusCode};
-use tauri::{AppHandle, Manager, UriSchemeResponder};
+use tauri::{AppHandle, Manager, State, UriSchemeResponder};
 use tokio::sync::Semaphore;
 
 /// Bound heavy thumbnail/preview decode concurrency so opening a 1000-file folder never starves UI or inspect_file.
 static DECODE_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static PROTO_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static DURATION_CACHE: OnceLock<Mutex<HashMap<(String, String), f64>>> = OnceLock::new();
 
 fn decode_semaphore() -> &'static Arc<Semaphore> {
     DECODE_SEM.get_or_init(|| Arc::new(Semaphore::new(6)))
+}
+
+fn duration_cache() -> &'static Mutex<HashMap<(String, String), f64>> {
+    DURATION_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_video_duration(path: &Path, mtime: &str) -> f64 {
+    let key = (path.to_string_lossy().to_string(), mtime.to_string());
+    if let Ok(g) = duration_cache().lock() {
+        if let Some(&dur) = g.get(&key) {
+            return dur;
+        }
+    }
+    let dur = ffprobe_duration(path).unwrap_or(0.0);
+    if let Ok(mut g) = duration_cache().lock() {
+        if g.len() > 500 {
+            g.clear();
+        }
+        g.insert(key, dur);
+    }
+    dur
+}
+
+fn write_cache_file(cf: &Path, bytes: &[u8]) {
+    let seq = PROTO_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = cf.with_extension(format!("jpg.{}.{}.tmp", std::process::id(), seq));
+    if std::fs::write(&tmp, bytes).is_ok() && std::fs::rename(&tmp, cf).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// Properly parse query string using `url::form_urlencoded::parse` (handles `+` as space, `%20` as space, `%2B` as `+`, UTF-8 diacritics, `#`, `&`).
@@ -198,59 +230,24 @@ fn serve_file_with_range(path: &Path, range_header: Option<&str>) -> Response<Ve
         .unwrap()
 }
 
-fn detect_exif_orientation(path: &Path, ext: &str) -> u16 {
-    if !matches!(ext, "jpg" | "jpeg" | "webp" | "tif" | "tiff") {
-        return 1;
-    }
-    let Ok(bytes) = std::fs::read(path) else {
-        return 1;
-    };
-    if matches!(ext, "jpg" | "jpeg") {
-        if let Some(j) = parse_jpeg_bytes(&bytes) {
-            if let Some(ex) = j.exif_raw {
-                return read_tiff_orientation(&ex);
-            }
-        }
-    } else if ext == "webp" {
-        if let Some(w) = parse_webp_bytes(&bytes) {
-            if let Some(ex) = w.exif_raw {
-                return read_tiff_orientation(&ex);
-            }
-        }
-    } else {
-        return read_tiff_orientation(&bytes);
-    }
-    1
-}
-
-fn apply_orientation(img: DynamicImage, orientation: u16) -> DynamicImage {
-    match orientation {
-        2 => img.fliph(),
-        3 => img.rotate180(),
-        4 => img.flipv(),
-        5 => img.rotate90().fliph(),
-        6 => img.rotate90(),
-        7 => img.rotate270().fliph(),
-        8 => img.rotate270(),
-        _ => img,
-    }
-}
-
 pub fn generate_rust_image_jpeg(path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
-    let ext = ext_lower(path);
-    let img = ImageReader::open(path)
+    let mut decoder = ImageReader::open(path)
         .map_err(|e| format!("open image: {e}"))?
         .with_guessed_format()
         .map_err(|e| format!("guess image format: {e}"))?
-        .decode()
-        .map_err(|e| format!("decode image: {e}"))?;
+        .into_decoder()
+        .map_err(|e| format!("init image decoder: {e}"))?;
 
-    let oriented = apply_orientation(img, detect_exif_orientation(path, &ext));
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder).map_err(|e| format!("decode image: {e}"))?;
+    img.apply_orientation(orientation);
 
-    let resized = if oriented.width() > max_dim || oriented.height() > max_dim {
-        oriented.thumbnail(max_dim, max_dim)
+    let resized = if img.width() > max_dim || img.height() > max_dim {
+        img.thumbnail(max_dim, max_dim)
     } else {
-        oriented
+        img
     };
 
     let rgb = resized.to_rgb8();
@@ -287,49 +284,55 @@ pub fn generate_thumbnail_bytes(path: &Path, max_dim: u32) -> Result<(&'static s
     Ok(("image/jpeg", generated))
 }
 
-fn serve_thumb(app: &AppHandle, path: &Path, mtime: &str, max_dim: u32) -> Response<Vec<u8>> {
-    let ext = ext_lower(path);
+async fn serve_thumb(app: AppHandle, path: PathBuf, mtime: String, max_dim: u32) -> Response<Vec<u8>> {
+    let ext = ext_lower(&path);
     if ext == "svg" {
-        return match std::fs::read(path) {
+        return tauri::async_runtime::spawn_blocking(move || match std::fs::read(&path) {
             Ok(bytes) => bytes_response("image/svg+xml", bytes, "public, max-age=86400"),
             Err(e) => error_response(StatusCode::NOT_FOUND, &e.to_string()),
-        };
+        })
+        .await
+        .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
     }
 
     let dim = max_dim.clamp(96, 640);
-    let key = cache_key(&[&path.to_string_lossy(), mtime, &dim.to_string(), "thumb_v2"]);
-    let cached_file = cache_dir(app, "thumbs").map(|d| d.join(format!("{key}.jpg")));
+    let key = cache_key(&[&path.to_string_lossy(), &mtime, &dim.to_string(), "thumb_v2"]);
+    let cached_file = cache_dir(&app, "thumbs").map(|d| d.join(format!("{key}.jpg")));
 
-    // Instant zero-lock disk cache hit!
-    if let Some(ref cf) = cached_file {
-        if let Ok(bytes) = std::fs::read(cf) {
+    // Instant zero-semaphore disk cache hit!
+    if let Some(cf) = cached_file.clone() {
+        let hit = tauri::async_runtime::spawn_blocking(move || std::fs::read(&cf).ok())
+            .await
+            .ok()
+            .flatten();
+        if let Some(bytes) = hit {
             if !bytes.is_empty() {
                 return bytes_response("image/jpeg", bytes, "public, max-age=86400");
             }
         }
     }
 
-    let _permit = tauri::async_runtime::block_on(decode_semaphore().acquire()).ok();
-    match generate_thumbnail_bytes(path, dim) {
+    // Acquire decode semaphore ASYNC before claiming a blocking OS thread
+    let _permit = decode_semaphore().acquire().await.ok();
+    tauri::async_runtime::spawn_blocking(move || match generate_thumbnail_bytes(&path, dim) {
         Ok((mime, bytes)) => {
             if mime == "image/jpeg" {
                 if let Some(ref cf) = cached_file {
-                    let tmp = cf.with_extension("jpg.tmp");
-                    if std::fs::write(&tmp, &bytes).is_ok() {
-                        let _ = std::fs::rename(&tmp, cf);
-                    }
+                    write_cache_file(cf, &bytes);
                 }
             }
             bytes_response(mime, bytes, "public, max-age=86400")
         }
         Err(e) => error_response(StatusCode::UNPROCESSABLE_ENTITY, &e),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
 }
 
-fn serve_scrub(
-    app: &AppHandle,
-    path: &Path,
-    mtime: &str,
+async fn serve_scrub(
+    app: AppHandle,
+    path: PathBuf,
+    mtime: String,
     slot: u32,
     total_slots: u32,
 ) -> Response<Vec<u8>> {
@@ -337,81 +340,93 @@ fn serve_scrub(
     let idx = slot.min(total - 1);
     let key = cache_key(&[
         &path.to_string_lossy(),
-        mtime,
+        &mtime,
         &format!("scrub-{idx}-{total}"),
     ]);
-    let cached_file = cache_dir(app, "scrub").map(|d| d.join(format!("{key}.jpg")));
+    let cached_file = cache_dir(&app, "scrub").map(|d| d.join(format!("{key}.jpg")));
 
-    if let Some(ref cf) = cached_file {
-        if let Ok(bytes) = std::fs::read(cf) {
+    if let Some(cf) = cached_file.clone() {
+        let hit = tauri::async_runtime::spawn_blocking(move || std::fs::read(&cf).ok())
+            .await
+            .ok()
+            .flatten();
+        if let Some(bytes) = hit {
             if !bytes.is_empty() {
                 return bytes_response("image/jpeg", bytes, "public, max-age=86400");
             }
         }
     }
 
-    let _permit = tauri::async_runtime::block_on(decode_semaphore().acquire()).ok();
-    let dur = ffprobe_duration(path).unwrap_or(0.0);
-    let seek = if dur > 0.2 {
-        let frac = (idx as f64 + 0.5) / (total as f64);
-        Some((dur * frac).min((dur - 0.05).max(0.0)))
-    } else {
-        None
-    };
+    let _permit = decode_semaphore().acquire().await.ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dur = cached_video_duration(&path, &mtime);
+        let seek = if dur > 0.2 {
+            let frac = (idx as f64 + 0.5) / (total as f64);
+            Some((dur * frac).min((dur - 0.05).max(0.0)))
+        } else {
+            None
+        };
 
-    match extract_jpeg_frame(path, seek, 320, false) {
-        Ok(bytes) => {
-            if let Some(ref cf) = cached_file {
-                let tmp = cf.with_extension("jpg.tmp");
-                if std::fs::write(&tmp, &bytes).is_ok() {
-                    let _ = std::fs::rename(&tmp, cf);
+        match extract_jpeg_frame(&path, seek, 320, false) {
+            Ok(bytes) => {
+                if let Some(ref cf) = cached_file {
+                    write_cache_file(cf, &bytes);
                 }
+                bytes_response("image/jpeg", bytes, "public, max-age=86400")
             }
-            bytes_response("image/jpeg", bytes, "public, max-age=86400")
+            Err(e) => error_response(StatusCode::UNPROCESSABLE_ENTITY, &e),
         }
-        Err(e) => error_response(StatusCode::UNPROCESSABLE_ENTITY, &e),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
 }
 
-fn serve_preview(app: &AppHandle, path: &Path, mtime: &str, max_dim: u32) -> Response<Vec<u8>> {
-    let ext = ext_lower(path);
+async fn serve_preview(app: AppHandle, path: PathBuf, mtime: String, max_dim: u32) -> Response<Vec<u8>> {
+    let ext = ext_lower(&path);
     if is_webview_native_image(&ext) {
-        return serve_file_with_range(path, None);
+        return tauri::async_runtime::spawn_blocking(move || serve_file_with_range(&path, None))
+            .await
+            .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()));
     }
 
     let dim = max_dim.clamp(640, 2400);
-    let key = cache_key(&[&path.to_string_lossy(), mtime, &dim.to_string(), "preview_v2"]);
-    let cached_file = cache_dir(app, "previews").map(|d| d.join(format!("{key}.jpg")));
+    let key = cache_key(&[&path.to_string_lossy(), &mtime, &dim.to_string(), "preview_v2"]);
+    let cached_file = cache_dir(&app, "previews").map(|d| d.join(format!("{key}.jpg")));
 
-    if let Some(ref cf) = cached_file {
-        if let Ok(bytes) = std::fs::read(cf) {
+    if let Some(cf) = cached_file.clone() {
+        let hit = tauri::async_runtime::spawn_blocking(move || std::fs::read(&cf).ok())
+            .await
+            .ok()
+            .flatten();
+        if let Some(bytes) = hit {
             if !bytes.is_empty() {
                 return bytes_response("image/jpeg", bytes, "public, max-age=86400");
             }
         }
     }
 
-    let _permit = tauri::async_runtime::block_on(decode_semaphore().acquire()).ok();
-    let is_exr = ext == "exr";
-    let res = if is_rust_image_decodable(&ext) && ext != "tif" && ext != "tiff" {
-        generate_rust_image_jpeg(path, dim)
-            .or_else(|_| extract_jpeg_frame(path, None, dim, is_exr))
-    } else {
-        extract_jpeg_frame(path, None, dim, is_exr)
-    };
+    let _permit = decode_semaphore().acquire().await.ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let is_exr = ext == "exr";
+        let res = if is_rust_image_decodable(&ext) && ext != "tif" && ext != "tiff" {
+            generate_rust_image_jpeg(&path, dim)
+                .or_else(|_| extract_jpeg_frame(&path, None, dim, is_exr))
+        } else {
+            extract_jpeg_frame(&path, None, dim, is_exr)
+        };
 
-    match res {
-        Ok(bytes) => {
-            if let Some(ref cf) = cached_file {
-                let tmp = cf.with_extension("jpg.tmp");
-                if std::fs::write(&tmp, &bytes).is_ok() {
-                    let _ = std::fs::rename(&tmp, cf);
+        match res {
+            Ok(bytes) => {
+                if let Some(ref cf) = cached_file {
+                    write_cache_file(cf, &bytes);
                 }
+                bytes_response("image/jpeg", bytes, "public, max-age=86400")
             }
-            bytes_response("image/jpeg", bytes, "public, max-age=86400")
+            Err(e) => error_response(StatusCode::UNPROCESSABLE_ENTITY, &e),
         }
-        Err(e) => error_response(StatusCode::UNPROCESSABLE_ENTITY, &e),
-    }
+    })
+    .await
+    .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
 }
 
 pub fn handle_media_protocol(
@@ -427,7 +442,7 @@ pub fn handle_media_protocol(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn(async move {
         let params = parse_query(&uri);
         let Some(file_str) = params.get("path") else {
             responder.respond(error_response(StatusCode::BAD_REQUEST, "Missing path"));
@@ -441,16 +456,20 @@ pub fn handle_media_protocol(
             ));
             return;
         }
-        let mtime = params.get("mtime").map(|s| s.as_str()).unwrap_or("0");
+        let mtime = params.get("mtime").cloned().unwrap_or_else(|| "0".to_string());
 
         let resp = match path_part.as_str() {
-            "/file" => serve_file_with_range(&file_path, range_header.as_deref()),
+            "/file" => tauri::async_runtime::spawn_blocking(move || {
+                serve_file_with_range(&file_path, range_header.as_deref())
+            })
+            .await
+            .unwrap_or_else(|e| error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())),
             "/thumb" => {
                 let w = params
                     .get("w")
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(320);
-                serve_thumb(&app, &file_path, mtime, w)
+                serve_thumb(app, file_path, mtime, w).await
             }
             "/scrub" => {
                 let slot = params
@@ -461,14 +480,14 @@ pub fn handle_media_protocol(
                     .get("total")
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(8);
-                serve_scrub(&app, &file_path, mtime, slot, total)
+                serve_scrub(app, file_path, mtime, slot, total).await
             }
             "/preview" => {
                 let w = params
                     .get("w")
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(1600);
-                serve_preview(&app, &file_path, mtime, w)
+                serve_preview(app, file_path, mtime, w).await
             }
             _ => error_response(StatusCode::NOT_FOUND, "Unknown endpoint"),
         };
@@ -519,7 +538,14 @@ pub async fn prepare_video_proxy(
 }
 
 #[tauri::command]
-pub async fn clear_media_cache(app: AppHandle) -> Result<u64, String> {
+pub async fn clear_media_cache(
+    app: AppHandle,
+    cache: State<'_, MetadataCacheState>,
+) -> Result<u64, String> {
+    cache.clear_all();
+    if let Ok(mut g) = duration_cache().lock() {
+        g.clear();
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let mut freed = 0u64;
         if let Ok(base) = app.path().app_cache_dir() {

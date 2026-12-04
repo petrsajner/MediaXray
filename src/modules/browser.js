@@ -52,6 +52,8 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
   let scanGen = 0;
   let scanRunning = false;
   let scanningProgress = "";
+  let listingTruncated = false;
+  let searchTimer = 0;
   const history = { stack: [], index: -1 };
   const expandedSet = new Set(appState.expanded || []);
 
@@ -140,8 +142,11 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     oninput: (e) => {
       searchQuery = e.target.value;
       clearBtn.style.display = searchQuery ? "" : "none";
-      renderFiles();
-      if (searchQuery.trim()) kickViewportScheduler();
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        renderFiles();
+        if (searchQuery.trim()) kickViewportScheduler();
+      }, 110);
     },
   });
   const clearBtn = h(
@@ -450,8 +455,8 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
   }
 
   // ── Navigation (Explorer-instant!) ──
-  async function navigate(path, push = true, { preserveSelection = false, onlyIfChanged = false } = {}) {
-    if (!path) return;
+  async function navigate(path, push = true, { preserveSelection = false, onlyIfChanged = false, selectPath = null } = {}) {
+    if (!path) return false;
     const gen = ++navGen;
     const prevSig = onlyIfChanged ? entriesSignature(rawEntries) : null;
     const prevPrimary = preserveSelection ? primaryPath : null;
@@ -494,7 +499,13 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     paintTree();
     // Run tree reveal & watcher non-blocking in background so folder listing never waits
     revealInTree(path);
-    invoke("watch_folder", { path, recursive: appState.recursive }).catch(() => {});
+    invoke("watch_folder", { path, recursive: appState.recursive })
+      .then(() => {
+        if (gen === navGen) callbacks.onWatchState?.(true);
+      })
+      .catch(() => {
+        if (gen === navGen) callbacks.onWatchState?.(false);
+      });
 
     let listing;
     try {
@@ -502,7 +513,9 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
         ? await invoke("list_dir_recursive", { path })
         : await invoke("list_dir", { path });
     } catch (err) {
-      if (gen !== navGen) return;
+      if (gen !== navGen) return false;
+      callbacks.onWatchState?.(false);
+      listingTruncated = false;
       clear(filesEl);
       filesEl.appendChild(
         h(
@@ -513,13 +526,14 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
           h("div", {}, String(err)),
         ),
       );
-      return;
+      return false;
     }
-    if (gen !== navGen) return;
+    if (gen !== navGen) return false;
 
     const nextEntries = listing.entries || [];
+    listingTruncated = Boolean(listing.truncated);
     if (onlyIfChanged && prevSig === entriesSignature(nextEntries)) {
-      return; // Nothing actually changed on disk — leave DOM completely untouched!
+      return true; // Nothing actually changed on disk — leave DOM completely untouched!
     }
 
     // Invalidate cached badges for any file whose size or mtime changed
@@ -553,7 +567,7 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
           folderPath: path,
           files: mediaSigs,
         });
-        if (gen !== navGen) return;
+        if (gen !== navGen) return false;
         for (const b of cached) {
           badgeMap.set(b.path, b);
         }
@@ -574,12 +588,19 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     persistState();
     renderFiles();
 
+    if (selectPath) {
+      const dropped = visibleEntries.find((e) => !e.isDir && samePath(e.path, selectPath));
+      if (dropped) {
+        selectSingle(dropped, { focusList: false, scrollIntoView: true });
+      }
+    }
+
     if (!primaryPath) {
       const firstMedia = visibleEntries.find((e) => !e.isDir && e.isMedia);
       if (firstMedia) {
         selectSingle(firstMedia, { focusList: false });
       }
-    } else {
+    } else if (!selectPath) {
       const entry = entryByPath.get(primaryPath);
       if (entry && !entry.isDir) callbacks.onSelectionChanged?.(entry, selectedMediaEntries());
     }
@@ -588,6 +609,7 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     scanGen++;
     scanRunning = false;
     kickViewportScheduler();
+    return true;
   }
 
   // ── Viewport-Prioritized Metadata Scheduler ──
@@ -714,9 +736,14 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
   function isMetaOnlyMatch(entry, badgeInfo) {
     const q = searchQuery.trim().toLowerCase();
     if (!q || entry.isDir || searchScope === "name") return false;
-    const inName = entry.name.toLowerCase().includes(q);
-    const inMeta = badgeInfo?.searchText?.includes(q) || false;
-    return inMeta && !inName;
+    const terms = q.split(/\s+/).filter(Boolean);
+    if (!terms.length) return false;
+    const lowName = entry.name.toLowerCase();
+    const lowMeta = badgeInfo?.searchText || "";
+    const inNameAll = terms.every((t) => lowName.includes(t));
+    if (inNameAll) return false;
+    const combined = searchScope === "meta" ? lowMeta : `${lowName} ${lowMeta}`;
+    return terms.every((t) => combined.includes(t)) && terms.some((t) => lowMeta.includes(t));
   }
 
   // ── Filter, Sort & Render ──
@@ -895,6 +922,7 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     const selCount = selected.size;
     const nodes = [
       h("span", {}, `${mediaCount} media${mediaCount === 1 ? "" : " files"}`),
+      listingTruncated ? h("span", { title: "Recursive listing capped at 8,000 files for performance" }, "· limit 8,000 reached") : null,
       selCount ? h("span", {}, `· ${selCount} selected`) : null,
       scanningProgress ? h("span", { class: "scan-progress" }, scanningProgress) : null,
     ].filter(Boolean);
@@ -1065,17 +1093,27 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     }
   }
 
+  function expandEntryPaths(list) {
+    const out = [];
+    for (const e of list) {
+      if (e.isSeq && e.seqMembers?.length) out.push(...e.seqMembers);
+      else out.push(e.path);
+    }
+    return out;
+  }
+
   async function moveSelected() {
     const list = selectedMediaEntries();
     if (!list.length) return;
+    const paths = expandEntryPaths(list);
     const dst = await invoke("pick_folder", {
       initial: appState.cwd,
-      title: `Move ${list.length} file${list.length > 1 ? "s" : ""} to…`,
+      title: `Move ${paths.length} file${paths.length > 1 ? "s" : ""} to…`,
     });
     if (!dst) return;
     try {
       const res = await invoke("move_files", {
-        paths: list.map((e) => e.path),
+        paths,
         targetDir: dst,
       });
       if (res.failed.length) {
@@ -1092,12 +1130,13 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
   async function trashSelected() {
     const list = selectedMediaEntries();
     if (!list.length) return;
+    const paths = expandEntryPaths(list);
     const ok = await showConfirmModal({
       title: "Move to Recycle Bin",
       message:
-        list.length === 1
+        paths.length === 1
           ? `Move "${list[0].name}" to the Windows Recycle Bin?`
-          : `Move ${list.length} selected files to the Windows Recycle Bin?`,
+          : `Move ${paths.length} selected files to the Windows Recycle Bin?`,
       confirmLabel: "Move to Recycle Bin",
       danger: true,
     });
@@ -1105,7 +1144,7 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
 
     const curIdx = visibleEntries.findIndex((e) => e.path === primaryPath);
     try {
-      const res = await invoke("trash_files", { paths: list.map((e) => e.path) });
+      const res = await invoke("trash_files", { paths });
       if (res.failed.length) {
         showToast(`Trashed ${res.succeeded.length}, failed ${res.failed.length}`, "warn");
       } else {
@@ -1121,14 +1160,15 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     }
   }
 
-  // Smart live folder watcher: only repaints if actual files/sizes/mtimes changed!
+  // Smart live folder watcher: only repaints if actual files/sizes/mtimes changed in the current folder!
   let watchTimer = 0;
-  listen("folder-changed", () => {
+  listen("folder-changed", (ev) => {
     if (!appState.cwd) return;
+    if (ev?.payload && !samePath(ev.payload, appState.cwd)) return;
     clearTimeout(watchTimer);
     watchTimer = setTimeout(() => {
       navigate(appState.cwd, false, { preserveSelection: true, onlyIfChanged: true });
-    }, 350);
+    }, 300);
   });
 
   async function init() {
@@ -1142,12 +1182,20 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
       quickAccess = [];
     }
     paintTree();
+    let opened = false;
     if (appState.cwd) {
-      await navigate(appState.cwd, true);
-    } else if (quickAccess.length) {
+      opened = await navigate(appState.cwd, true);
+    }
+    if (!opened && quickAccess.length) {
       const pics = quickAccess.find(([l]) => l === "Pictures") || quickAccess[0];
-      if (pics) await navigate(pics[1], true);
-    } else {
+      if (pics) {
+        if (appState.cwd && !samePath(appState.cwd, pics[1])) {
+          showToast("Previous folder not found — opened default folder", "info");
+        }
+        opened = await navigate(pics[1], true);
+      }
+    }
+    if (!opened) {
       renderFiles();
     }
   }
@@ -1213,5 +1261,6 @@ export function createBrowser(rootEl, { appState, persistState, callbacks }) {
     getSelectedMedia: selectedMediaEntries,
     getPrimaryEntry: () => visibleEntries.find((e) => e.path === primaryPath) || null,
     invalidateBadge: (p) => badgeMap.delete(p),
+    clearBadgeCache: () => badgeMap.clear(),
   };
 }

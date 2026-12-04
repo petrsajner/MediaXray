@@ -13,6 +13,7 @@ export function createPreview(rootEl, { callbacks }) {
   let activeMediaEl = null; // <video> or <audio> for Spacebar play/pause
   let triggerProxyPlay = null; // Spacebar can also start ProRes proxy playback!
   let lightboxOpen = false;
+  let lightboxCleanup = null;
   let stageGen = 0;
 
   // Keep header & stage separate so metadata arriving 15ms after selection updates the header WITHOUT resetting an active video!
@@ -438,11 +439,29 @@ export function createPreview(rootEl, { callbacks }) {
     wrap.append(img, playOverlayBtn, note);
   }
 
+  function closeLightbox() {
+    if (lightboxCleanup) {
+      const fn = lightboxCleanup;
+      lightboxCleanup = null;
+      fn();
+    }
+    if (!lightboxOpen) return false;
+    lightboxOpen = false;
+    clear(document.getElementById("lightbox-root"));
+    return true;
+  }
+
   // ── Fullscreen Lightbox (with smooth zoom/pan + in-app ProRes proxy playback) ──
   function openLightbox() {
     if (!currentEntry || (currentEntry.kind !== "image" && currentEntry.kind !== "video")) return;
     if (activeMediaEl && !activeMediaEl.paused) {
       activeMediaEl.pause();
+    }
+    // Always detach any previous lightbox keydown listener before re-opening (prevents listener multiplication on arrow navigation)
+    if (lightboxCleanup) {
+      const fn = lightboxCleanup;
+      lightboxCleanup = null;
+      fn();
     }
     const lbRoot = document.getElementById("lightbox-root");
     clear(lbRoot);
@@ -455,19 +474,20 @@ export function createPreview(rootEl, { callbacks }) {
     let dragging = false;
     let startX = 0;
     let startY = 0;
+    let lightboxVideoEl = null;
 
     const zoomBadge = h("span", { class: "preview-dims", style: { color: "#cbd5e1" } }, "100%");
 
-    const close = () => {
-      lightboxOpen = false;
-      document.removeEventListener("keydown", onKey);
-      clear(lbRoot);
-    };
+    const close = () => closeLightbox();
 
     const onKey = (e) => {
       if (e.key === "Escape") {
         e.preventDefault();
         close();
+      } else if (e.key === " " && lightboxVideoEl) {
+        e.preventDefault();
+        if (lightboxVideoEl.paused) lightboxVideoEl.play().catch(() => {});
+        else lightboxVideoEl.pause();
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         callbacks.onStepSelection?.(-1);
@@ -483,6 +503,9 @@ export function createPreview(rootEl, { callbacks }) {
       }
     };
     document.addEventListener("keydown", onKey);
+    lightboxCleanup = () => {
+      document.removeEventListener("keydown", onKey);
+    };
 
     const stage = h("div", { class: "lightbox-stage" });
 
@@ -570,6 +593,7 @@ export function createPreview(rootEl, { callbacks }) {
             controls: true,
             preload: "auto",
           });
+          lightboxVideoEl = v;
           stage.appendChild(v);
           v.play().catch(() => {});
         } catch (err) {
@@ -587,6 +611,7 @@ export function createPreview(rootEl, { callbacks }) {
           controls: true,
           preload: "auto",
         });
+        lightboxVideoEl = vid;
         vid.addEventListener("error", () => loadLightboxProxy());
         stage.appendChild(vid);
         vid.play().catch(() => {});
@@ -669,11 +694,6 @@ export function createPreview(rootEl, { callbacks }) {
     },
     openLightbox,
     isLightboxOpen: () => lightboxOpen,
-    closeLightbox: () => {
-      if (!lightboxOpen) return false;
-      lightboxOpen = false;
-      clear(document.getElementById("lightbox-root"));
-      return true;
-    },
+    closeLightbox,
   };
 }

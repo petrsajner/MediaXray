@@ -3,6 +3,13 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+static LORA_RE: OnceLock<Regex> = OnceLock::new();
+
+fn lora_regex() -> &'static Regex {
+    LORA_RE.get_or_init(|| Regex::new(r"<lora:([^:>]+):([^>]+)>").expect("valid lora regex"))
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -173,10 +180,8 @@ pub fn parse_a1111_parameters(raw: &str) -> Option<AiSummary> {
 
     // Extract inline <lora:name:weight> tags from prompt
     if let Some(ref p) = ai.prompt {
-        if let Ok(re) = Regex::new(r"<lora:([^:>]+):([^>]+)>") {
-            for cap in re.captures_iter(p) {
-                ai.loras.push(format!("{} ({})", &cap[1], &cap[2]));
-            }
+        for cap in lora_regex().captures_iter(p) {
+            ai.loras.push(format!("{} ({})", &cap[1], &cap[2]));
         }
     }
 
@@ -263,11 +268,14 @@ pub fn parse_comfyui(prompt_json: Option<&str>, workflow_json: Option<&str>) -> 
             };
             let ct_low = class_type.to_ascii_lowercase();
 
-            // Capture any prompt-like string input
+            // Capture any prompt-like string input (links are JSON arrays, so as_str() safely skips them)
             for key in [
                 "text",
                 "prompt",
                 "positive",
+                "negative",
+                "text_positive",
+                "text_negative",
                 "text_g",
                 "text_l",
                 "clip_l",
@@ -276,7 +284,7 @@ pub fn parse_comfyui(prompt_json: Option<&str>, workflow_json: Option<&str>) -> 
             ] {
                 if let Some(s) = inputs.get(key).and_then(|v| v.as_str()) {
                     let trimmed = s.trim();
-                    if !trimmed.is_empty() && !trimmed.starts_with('[') {
+                    if !trimmed.is_empty() {
                         let entry = text_by_node.entry(id.clone()).or_default();
                         if entry.is_empty() {
                             *entry = trimmed.to_string();
@@ -288,11 +296,18 @@ pub fn parse_comfyui(prompt_json: Option<&str>, workflow_json: Option<&str>) -> 
                 }
             }
 
-            // Sampler links to positive/negative conditioning
-            if ct_low.contains("sampler") || ct_low.contains("guider") {
-                if let Some(arr) = inputs.get("positive").and_then(|v| v.as_array()) {
-                    if let Some(src_id) = arr.first().and_then(|v| v.as_str()) {
-                        pos_ids.push(src_id.to_string());
+            // Sampler / Guider / Flux / Wan / LTX split-node parameters & links
+            if ct_low.contains("sampler")
+                || ct_low.contains("guider")
+                || ct_low.contains("scheduler")
+                || ct_low.contains("noise")
+                || ct_low.contains("guidance")
+            {
+                for link_k in ["positive", "conditioning", "guider"] {
+                    if let Some(arr) = inputs.get(link_k).and_then(|v| v.as_array()) {
+                        if let Some(src_id) = arr.first().and_then(|v| v.as_str()) {
+                            pos_ids.push(src_id.to_string());
+                        }
                     }
                 }
                 if let Some(arr) = inputs.get("negative").and_then(|v| v.as_array()) {
@@ -300,16 +315,12 @@ pub fn parse_comfyui(prompt_json: Option<&str>, workflow_json: Option<&str>) -> 
                         neg_ids.push(src_id.to_string());
                     }
                 }
-                if let Some(arr) = inputs.get("conditioning").and_then(|v| v.as_array()) {
-                    if let Some(src_id) = arr.first().and_then(|v| v.as_str()) {
-                        pos_ids.push(src_id.to_string());
-                    }
-                }
                 for (k, label) in [
                     ("seed", "Seed"),
                     ("noise_seed", "Seed"),
                     ("steps", "Steps"),
                     ("cfg", "CFG"),
+                    ("guidance", "Guidance"),
                     ("sampler_name", "Sampler"),
                     ("scheduler", "Scheduler"),
                     ("denoise", "Denoise"),
@@ -322,8 +333,14 @@ pub fn parse_comfyui(prompt_json: Option<&str>, workflow_json: Option<&str>) -> 
                 }
             }
 
-            // Models / Checkpoints / UNets / Diffusion models
-            for key in ["ckpt_name", "unet_name", "model_name", "diffusion_model"] {
+            // Models / Checkpoints / UNets / Diffusion models / GGUF
+            for key in [
+                "ckpt_name",
+                "unet_name",
+                "model_name",
+                "diffusion_model",
+                "gguf_name",
+            ] {
                 if let Some(m) = inputs.get(key).and_then(|v| v.as_str()) {
                     let clean = m.rsplit(['/', '\\']).next().unwrap_or(m);
                     if ai.model.is_none() {
@@ -334,7 +351,7 @@ pub fn parse_comfyui(prompt_json: Option<&str>, workflow_json: Option<&str>) -> 
                 }
             }
 
-            // LoRAs
+            // Standard LoRA loaders
             for key in ["lora_name", "lora"] {
                 if let Some(l) = inputs.get(key).and_then(|v| v.as_str()) {
                     let clean = l
@@ -352,6 +369,34 @@ pub fn parse_comfyui(prompt_json: Option<&str>, workflow_json: Option<&str>) -> 
                     };
                     if !ai.loras.contains(&entry) {
                         ai.loras.push(entry);
+                    }
+                }
+            }
+
+            // Power Lora Loader (rgthree) format: lora_1: { on: true, lora: "foo.safetensors", strength: 0.8 }
+            for (k, v) in inputs {
+                if k.starts_with("lora_") {
+                    if let Some(obj) = v.as_object() {
+                        let enabled = obj.get("on").and_then(|b| b.as_bool()).unwrap_or(true);
+                        if enabled {
+                            if let Some(l) = obj.get("lora").and_then(|s| s.as_str()) {
+                                if !l.is_empty() && !l.eq_ignore_ascii_case("None") {
+                                    let clean = l
+                                        .rsplit(['/', '\\'])
+                                        .next()
+                                        .unwrap_or(l)
+                                        .trim_end_matches(".safetensors");
+                                    let strength = obj.get("strength").and_then(value_to_scalar);
+                                    let entry = match strength {
+                                        Some(w) => format!("{clean} ({w})"),
+                                        None => clean.to_string(),
+                                    };
+                                    if !ai.loras.contains(&entry) {
+                                        ai.loras.push(entry);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -396,7 +441,16 @@ pub fn parse_comfyui(prompt_json: Option<&str>, workflow_json: Option<&str>) -> 
                     .and_then(|n| n.get("inputs"))
                     .and_then(|v| v.as_object())
                 {
-                    for link_key in ["conditioning", "text", "prompt", "positive", "string"] {
+                    for link_key in [
+                        "guider",
+                        "conditioning",
+                        "conditioning_1",
+                        "conditioning_2",
+                        "text",
+                        "prompt",
+                        "positive",
+                        "string",
+                    ] {
                         if let Some(arr) = inputs.get(link_key).and_then(|v| v.as_array()) {
                             if let Some(parent_id) = arr.first().and_then(|v| v.as_str()) {
                                 queue.push(parent_id.to_string());
@@ -419,9 +473,50 @@ pub fn parse_comfyui(prompt_json: Option<&str>, workflow_json: Option<&str>) -> 
         if ai.prompt.is_none() && !text_by_node.is_empty() {
             // Pick the longest descriptive text node as prompt
             let mut texts: Vec<(&String, &String)> = text_by_node.iter().collect();
-            texts.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+            texts.sort_by_key(|b| std::cmp::Reverse(b.1.len()));
             if let Some((_, longest)) = texts.first() {
                 ai.prompt = Some((*longest).clone());
+            }
+        }
+    } else if let Some(nodes) = w_val
+        .as_ref()
+        .and_then(|w| w.get("nodes"))
+        .and_then(|v| v.as_array())
+    {
+        // Workflow-only fallback (when PNG has `workflow` JSON without `prompt` graph)
+        let mut texts: Vec<String> = Vec::new();
+        for node in nodes {
+            let ntype = node
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let Some(widgets) = node.get("widgets_values").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if ntype.contains("cliptextencode") || ntype.contains("prompt") {
+                for w in widgets {
+                    if let Some(s) = w.as_str() {
+                        let t = s.trim();
+                        if !t.is_empty() && !texts.contains(&t.to_string()) {
+                            texts.push(t.to_string());
+                        }
+                    }
+                }
+            } else if ntype.contains("checkpoint") || ntype.contains("unet") {
+                if let Some(m) = widgets.first().and_then(|v| v.as_str()) {
+                    let clean = m.rsplit(['/', '\\']).next().unwrap_or(m);
+                    if ai.model.is_none() && !clean.is_empty() {
+                        ai.model = Some(clean.to_string());
+                    }
+                }
+            }
+        }
+        if !texts.is_empty() {
+            texts.sort_by_key(|s| std::cmp::Reverse(s.len()));
+            ai.prompt = Some(texts.remove(0));
+            if !texts.is_empty() {
+                ai.negative_prompt = Some(texts.remove(0));
             }
         }
     }
@@ -586,7 +681,7 @@ pub fn parse_all_ai_sources(
     for cand in text_map
         .get("parameters")
         .into_iter()
-        .chain(exif_map.get("UserComment").into_iter())
+        .chain(exif_map.get("UserComment"))
     {
         let t = cand.trim();
         if t.starts_with('{') && t.contains("sui_image_params") {
@@ -622,8 +717,8 @@ pub fn parse_all_ai_sources(
     for cand in text_map
         .get("parameters")
         .into_iter()
-        .chain(exif_map.get("UserComment").into_iter())
-        .chain(text_map.get("Comment").into_iter())
+        .chain(exif_map.get("UserComment"))
+        .chain(text_map.get("Comment"))
     {
         if let Some(ai) = parse_a1111_parameters(cand) {
             return ai;

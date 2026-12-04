@@ -15,18 +15,40 @@ use exif::parse_exif_block;
 use exr_glb::{parse_exr_file, parse_glb_or_gltf_file};
 use jpeg::parse_jpeg_bytes;
 use mp4_mkv::{matroska_has_alpha, parse_mp4_file};
-use png::parse_png_bytes;
+use png::parse_png_file;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex, OnceLock,
+};
 use std::time::UNIX_EPOCH;
 use tauri::{AppHandle, Manager, State};
 use webp_gif_svg::{parse_gif_bytes, parse_psd_bytes, parse_svg_bytes, parse_webp_bytes};
 use writer::{clean_media_file, edit_media_file, CleanMode, WriteResult};
 use xmp::{parse_xmp_xml, EditableMetadata, ParsedXmp};
+
+static DISK_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static XMP_PROMPT_STRIP_RE: OnceLock<Regex> = OnceLock::new();
+
+fn disk_cache_lock() -> &'static Mutex<()> {
+    DISK_CACHE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Strip user-authored AI prompt text from XMP before provenance/watermark keyword scanning to prevent false positives.
+fn strip_xmp_prompt_for_provenance(xml: &str) -> String {
+    let re = XMP_PROMPT_STRIP_RE.get_or_init(|| {
+        Regex::new(r"(?is)<(?:Iptc4xmpExt|iptcExt):AIPromptInformation\b[^>]*>[\s\S]*?</(?:Iptc4xmpExt|iptcExt):AIPromptInformation\s*>")
+            .expect("valid xmp prompt regex")
+    });
+    re.replace_all(xml, "").into_owned()
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -154,9 +176,11 @@ fn read_disk_folder_cache(file: &Path) -> DiskFolderCache {
 
 fn write_disk_folder_cache(file: &Path, cache: &DiskFolderCache) {
     if let Ok(json) = serde_json::to_vec(cache) {
-        let tmp = file.with_extension("json.tmp");
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(&tmp, file);
+        let n = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = file.with_extension(format!("json.{}.{}.tmp", std::process::id(), n));
+        if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, file).is_err() {
+            let _ = std::fs::copy(&tmp, file);
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -172,9 +196,18 @@ fn truncate_utf8_safe(s: &mut String, max_bytes: usize) {
     s.truncate(end);
 }
 
+type FullCacheKey = (String, u64, u64, u64, u64);
+type QuickCacheKey = (String, u64, u64);
+
 pub struct MetadataCacheState {
-    full: Mutex<HashMap<(String, u64, u64), FullMetadata>>,
-    quick: Mutex<HashMap<(String, u64, u64), QuickMetaBadge>>,
+    full: Mutex<HashMap<FullCacheKey, FullMetadata>>,
+    quick: Mutex<HashMap<QuickCacheKey, QuickMetaBadge>>,
+}
+
+impl Default for MetadataCacheState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MetadataCacheState {
@@ -193,6 +226,15 @@ impl MetadataCacheState {
             g.retain(|k, _| k.0 != path);
         }
     }
+
+    pub fn clear_all(&self) {
+        if let Ok(mut g) = self.full.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.quick.lock() {
+            g.clear();
+        }
+    }
 }
 
 fn file_sig(path: &Path) -> (u64, u64) {
@@ -207,6 +249,94 @@ fn file_sig(path: &Path) -> (u64, u64) {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     (mtime, size)
+}
+
+fn sidecar_sig(path: &Path) -> (u64, u64) {
+    let txt = path.with_extension("txt");
+    if txt.is_file() {
+        file_sig(&txt)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Read only PSD header + Image Resources section (skipping huge layer & pixel sections).
+fn read_psd_header_and_resources(path: &Path) -> Option<Vec<u8>> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 30];
+    f.read_exact(&mut hdr).ok()?;
+    if &hdr[0..4] != b"8BPS" {
+        return None;
+    }
+    let color_len = u32::from_be_bytes([hdr[26], hdr[27], hdr[28], hdr[29]]) as u64;
+    f.seek(SeekFrom::Current(color_len as i64)).ok()?;
+    let mut res_len_bytes = [0u8; 4];
+    f.read_exact(&mut res_len_bytes).ok()?;
+    let res_len = u32::from_be_bytes(res_len_bytes) as usize;
+    let capped_res = res_len.min(16 * 1024 * 1024);
+    let mut res_data = vec![0u8; capped_res];
+    let n = f.read(&mut res_data).ok()?;
+    res_data.truncate(n);
+
+    // Reconstruct compact PSD prefix with color_len = 0 so `parse_psd_bytes` parses header + resources directly
+    let mut out = Vec::with_capacity(34 + res_data.len());
+    out.extend_from_slice(&hdr[..26]);
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&(res_data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&res_data);
+    Some(out)
+}
+
+/// Read only JPEG header segments up to SOS (0xFFDA), skipping compressed pixel scan data.
+fn read_jpeg_headers(path: &Path) -> Option<Vec<u8>> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut out = Vec::with_capacity(64 * 1024);
+    let mut soi = [0u8; 2];
+    f.read_exact(&mut soi).ok()?;
+    if soi != [0xFF, 0xD8] {
+        return None;
+    }
+    out.extend_from_slice(&soi);
+    const MAX_HEADER_BYTES: usize = 8 * 1024 * 1024;
+    let mut b = [0u8; 1];
+    while out.len() < MAX_HEADER_BYTES {
+        if f.read_exact(&mut b).is_err() {
+            break;
+        }
+        if b[0] != 0xFF {
+            break;
+        }
+        let mut marker = 0xFFu8;
+        while marker == 0xFF {
+            if f.read_exact(&mut b).is_err() {
+                return Some(out);
+            }
+            marker = b[0];
+        }
+        out.push(0xFF);
+        out.push(marker);
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        let mut lb = [0u8; 2];
+        if f.read_exact(&mut lb).is_err() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes(lb) as usize;
+        if seg_len < 2 || out.len() + seg_len > MAX_HEADER_BYTES {
+            break;
+        }
+        out.extend_from_slice(&lb);
+        let mut seg = vec![0u8; seg_len - 2];
+        if f.read_exact(&mut seg).is_err() {
+            break;
+        }
+        out.extend_from_slice(&seg);
+    }
+    Some(out)
 }
 
 fn extract_ffprobe_info(
@@ -423,7 +553,14 @@ pub fn inspect_file_sync(path_str: &str, include_ffprobe: bool) -> Result<FullMe
     // so mismatched extensions (e.g. JPEG saved as .png) still extract full EXIF/XMP/C2PA/dimensions!
     match kind {
         MediaKind::Image => {
-            if ext == "exr" {
+            // Sniff the first 16 bytes first so huge PNG/JPEG/PSD/EXR files never get read wholly into RAM!
+            let mut magic = [0u8; 16];
+            let n_magic = std::fs::File::open(path)
+                .and_then(|mut f| f.read(&mut magic))
+                .unwrap_or(0);
+            let head = &magic[..n_magic];
+
+            if ext == "exr" || (n_magic >= 4 && u32::from_le_bytes([head[0], head[1], head[2], head[3]]) == 0x0131_2F76) {
                 if let Some(exr) = parse_exr_file(path) {
                     meta.technical.width = exr.width;
                     meta.technical.height = exr.height;
@@ -438,34 +575,34 @@ pub fn inspect_file_sync(path_str: &str, include_ffprobe: bool) -> Result<FullMe
                     }
                     meta.exr_attributes = exr.attributes;
                 }
-            } else if let Ok(bytes) = std::fs::read(path) {
-                if bytes.len() >= 8 && bytes[..8] == png::PNG_SIG {
-                    if let Some(p) = parse_png_bytes(&bytes) {
-                        meta.technical.width = p.width;
-                        meta.technical.height = p.height;
-                        if let Some(bd) = p.bit_depth {
-                            meta.technical.bit_depth = Some(format!("{bd}-bit"));
-                        }
-                        if let Some(ct) = p.color_type {
-                            meta.technical.has_alpha = ct.contains("Alpha") || ct == "RGBA";
-                            meta.technical.color_space = Some(ct);
-                        }
-                        meta.technical.color_chunks = p.color_chunks;
-                        meta.text_chunks = p.text_chunks;
-                        raw_xmp = p.xmp_xml;
-                        raw_exif = p.exif_raw;
-                        if let Some(c2) = p.c2pa_raw {
-                            has_c2pa_box = true;
-                            c2pa_blobs.push(c2);
-                        }
-                        if p.trailing_bytes > 0 {
-                            meta.structure_notes
-                                .push(format!("Appended trailing data after IEND: {} B", p.trailing_bytes));
-                        }
-                        meta.structure_notes.extend(p.chunk_summary);
+            } else if n_magic >= 8 && head[..8] == png::PNG_SIG {
+                if let Some(p) = parse_png_file(path) {
+                    meta.technical.width = p.width;
+                    meta.technical.height = p.height;
+                    if let Some(bd) = p.bit_depth {
+                        meta.technical.bit_depth = Some(format!("{bd}-bit"));
                     }
-                } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
-                    if let Some(j) = parse_jpeg_bytes(&bytes) {
+                    if let Some(ct) = p.color_type {
+                        meta.technical.has_alpha = ct.contains("Alpha") || ct == "RGBA";
+                        meta.technical.color_space = Some(ct);
+                    }
+                    meta.technical.color_chunks = p.color_chunks;
+                    meta.text_chunks = p.text_chunks;
+                    raw_xmp = p.xmp_xml;
+                    raw_exif = p.exif_raw;
+                    if let Some(c2) = p.c2pa_raw {
+                        has_c2pa_box = true;
+                        c2pa_blobs.push(c2);
+                    }
+                    if p.trailing_bytes > 0 {
+                        meta.structure_notes
+                            .push(format!("Appended trailing data after IEND: {} B", p.trailing_bytes));
+                    }
+                    meta.structure_notes.extend(p.chunk_summary);
+                }
+            } else if n_magic >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
+                if let Some(jbytes) = read_jpeg_headers(path) {
+                    if let Some(j) = parse_jpeg_bytes(&jbytes) {
                         meta.technical.width = j.width;
                         meta.technical.height = j.height;
                         if j.has_icc {
@@ -490,7 +627,21 @@ pub fn inspect_file_sync(path_str: &str, include_ffprobe: bool) -> Result<FullMe
                         }
                         meta.structure_notes.extend(j.segments_summary);
                     }
-                } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                }
+            } else if n_magic >= 4 && &head[0..4] == b"8BPS" {
+                if let Some(pbytes) = read_psd_header_and_resources(path) {
+                    if let Some(p) = parse_psd_bytes(&pbytes) {
+                        meta.technical.width = p.width;
+                        meta.technical.height = p.height;
+                        meta.technical.bit_depth = p.bit_depth.map(|b| format!("{b}-bit"));
+                        meta.technical.color_space = p.color_mode;
+                        raw_xmp = p.xmp_xml;
+                        raw_exif = p.exif_raw;
+                        meta.psd_info = p.info;
+                    }
+                }
+            } else if let Ok(bytes) = std::fs::read(path) {
+                if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
                     if let Some(w) = parse_webp_bytes(&bytes) {
                         meta.technical.width = w.width;
                         meta.technical.height = w.height;
@@ -508,16 +659,6 @@ pub fn inspect_file_sync(path_str: &str, include_ffprobe: bool) -> Result<FullMe
                         for (i, c) in g.comments.into_iter().enumerate() {
                             meta.text_chunks.insert(format!("Comment #{i}"), c);
                         }
-                    }
-                } else if bytes.len() >= 4 && &bytes[0..4] == b"8BPS" {
-                    if let Some(p) = parse_psd_bytes(&bytes) {
-                        meta.technical.width = p.width;
-                        meta.technical.height = p.height;
-                        meta.technical.bit_depth = p.bit_depth.map(|b| format!("{b}-bit"));
-                        meta.technical.color_space = p.color_mode;
-                        raw_xmp = p.xmp_xml;
-                        raw_exif = p.exif_raw;
-                        meta.psd_info = p.info;
                     }
                 } else if bytes.len() >= 4
                     && ((&bytes[0..4] == b"II*\0") || (&bytes[0..4] == b"MM\0*"))
@@ -625,18 +766,22 @@ pub fn inspect_file_sync(path_str: &str, include_ffprobe: bool) -> Result<FullMe
         }
     }
 
-    // Provenance / C2PA / Pixel Watermark scan across all collected metadata blobs
+    // Provenance / C2PA / Pixel Watermark scan across structural metadata (excluding user prompt text to avoid false positives)
+    let xmp_for_prov = raw_xmp.as_deref().map(strip_xmp_prompt_for_provenance);
     let mut scan_slices: Vec<&[u8]> = Vec::new();
     for b in &c2pa_blobs {
         scan_slices.push(b.as_slice());
     }
-    if let Some(ref x) = raw_xmp {
+    if let Some(ref x) = xmp_for_prov {
         scan_slices.push(x.as_bytes());
     }
     if let Some(ref ex) = raw_exif {
         scan_slices.push(ex.as_slice());
     }
-    for v in meta.text_chunks.values() {
+    for (k, v) in &meta.text_chunks {
+        if matches!(k.as_str(), "prompt" | "workflow" | "parameters" | "Description") {
+            continue;
+        }
         scan_slices.push(v.as_bytes());
     }
     for v in meta.container_tags.values() {
@@ -815,10 +960,17 @@ pub async fn inspect_file(
     path: String,
     cache: State<'_, MetadataCacheState>,
 ) -> Result<FullMetadata, String> {
-    let sig = file_sig(Path::new(&path));
-    let key = (path.clone(), sig.0, sig.1);
+    let p_for_sig = path.clone();
+    let (sig, side_sig) = tauri::async_runtime::spawn_blocking(move || {
+        let p = Path::new(&p_for_sig);
+        (file_sig(p), sidecar_sig(p))
+    })
+    .await
+    .map_err(|e| format!("inspect_file stat failed: {e}"))?;
+
+    let full_key = (path.clone(), sig.0, sig.1, side_sig.0, side_sig.1);
     if let Ok(g) = cache.full.lock() {
-        if let Some(hit) = g.get(&key) {
+        if let Some(hit) = g.get(&full_key) {
             return Ok(hit.clone());
         }
     }
@@ -831,10 +983,10 @@ pub async fn inspect_file(
         if g.len() > 400 {
             g.clear();
         }
-        g.insert(key.clone(), res.clone());
+        g.insert(full_key, res.clone());
     }
     if let Ok(mut g) = cache.quick.lock() {
-        g.insert(key, build_quick_badge(&res, true));
+        g.insert((path, sig.0, sig.1), build_quick_badge(&res, true));
     }
     Ok(res)
 }
@@ -852,6 +1004,7 @@ pub async fn load_folder_cache(
     };
     let valid_hits: Vec<((String, u64, u64), QuickMetaBadge)> =
         tauri::async_runtime::spawn_blocking(move || {
+            let _lock = disk_cache_lock().lock();
             let mut disk = read_disk_folder_cache(&cache_file);
             if disk.entries.is_empty() {
                 return Vec::new();
@@ -897,13 +1050,24 @@ pub async fn scan_badges(
     cache: State<'_, MetadataCacheState>,
 ) -> Result<Vec<QuickMetaBadge>, String> {
     let do_probe = probe_videos.unwrap_or(false);
-    let mut out = Vec::with_capacity(paths.len());
+    let sigged: Vec<(String, (String, u64, u64))> = tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|p| {
+                let sig = file_sig(Path::new(&p));
+                let key = (p.clone(), sig.0, sig.1);
+                (p, key)
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("scan_badges stat failed: {e}"))?;
+
+    let mut out = Vec::with_capacity(sigged.len());
     let mut to_scan = Vec::new();
 
-    for p in paths {
-        let sig = file_sig(Path::new(&p));
-        let key = (p.clone(), sig.0, sig.1);
-        if let Ok(g) = cache.quick.lock() {
+    if let Ok(g) = cache.quick.lock() {
+        for (p, key) in sigged {
             if let Some(hit) = g.get(&key) {
                 let ext = ext_lower(Path::new(&p));
                 let is_av = matches!(classify_ext(&ext), MediaKind::Video | MediaKind::Audio);
@@ -912,8 +1076,10 @@ pub async fn scan_badges(
                     continue;
                 }
             }
+            to_scan.push((p, key));
         }
-        to_scan.push((p, key));
+    } else {
+        to_scan = sigged;
     }
 
     if !to_scan.is_empty() {
@@ -932,9 +1098,10 @@ pub async fn scan_badges(
                         results.push((key, build_quick_badge(&meta, run_probe || !is_av)));
                     }
                 }
-                // Merge into persistent per-folder disk cache
+                // Merge into persistent per-folder disk cache under lock so parallel batches never lose entries
                 if let Some(ref cf) = cache_file {
                     if !results.is_empty() {
+                        let _lock = disk_cache_lock().lock();
                         let mut disk = read_disk_folder_cache(cf);
                         disk.version = FOLDER_CACHE_VERSION;
                         for ((path, modified, size), badge) in &results {
@@ -1072,7 +1239,8 @@ pub async fn export_metadata(
                     .join(",");
                     lines.push(row);
                 }
-                lines.join("\n")
+                // UTF-8 BOM so Windows Excel opens Czech/Unicode prompts cleanly
+                format!("\u{FEFF}{}", lines.join("\n"))
             }
             _ => {
                 // Human-readable TXT report

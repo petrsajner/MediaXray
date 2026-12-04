@@ -14,7 +14,7 @@ export function renderFolderTree(el, model, handlers) {
     el.appendChild(h("div", { class: "tree-section" }, "Quick Access"));
     for (const [label, path] of model.quickAccess) {
       el.appendChild(
-        flatRow(path, label, "📌", model.selected === path, handlers),
+        flatRow(path, label, "📌", samePath(model.selected, path), handlers),
       );
     }
   }
@@ -27,7 +27,7 @@ export function renderFolderTree(el, model, handlers) {
   } else {
     for (const p of model.favorites) {
       el.appendChild(
-        flatRow(p, baseName(p), "★", model.selected === p, handlers),
+        flatRow(p, baseName(p), "★", samePath(model.selected, p), handlers),
       );
     }
   }
@@ -35,7 +35,7 @@ export function renderFolderTree(el, model, handlers) {
   el.appendChild(h("div", { class: "tree-section" }, "Drives"));
   for (const d of model.drives) {
     const sub = d.freeBytes != null ? `${fmtBytes(d.freeBytes)} free` : "";
-    for (const node of renderNode(d.root, driveName(d.root), 1, model, handlers, sub, "💾")) {
+    for (const node of renderNode(d.root, d.label || driveName(d.root), 1, model, handlers, sub, "💾")) {
       el.appendChild(node);
     }
   }

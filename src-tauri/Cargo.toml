@@ -1,6 +1,6 @@
 [package]
 name = "mediaxray"
-version = "0.2.3"
+version = "0.2.4"
 description = "MediaXray - fast local AI & VFX media browser and metadata inspector"
 authors = ["Petr Sajner"]
 edition = "2021"
@@ -24,10 +24,8 @@ rfd = "0.15"
 trash = "5"
 sha2 = "0.10"
 url = "2"
-percent-encoding = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 walkdir = "2"
-chrono = { version = "0.4", features = ["clock"] }
 regex = "1"
 quick-xml = "0.36"
 

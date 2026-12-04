@@ -35,6 +35,8 @@ pub struct DirListing {
     pub hidden_skipped: usize,
     pub read_errors: usize,
     pub first_read_error: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[cfg(windows)]
@@ -76,7 +78,14 @@ fn modified_ms(meta: &std::fs::Metadata) -> u64 {
 fn enumerate_windows_drives() -> Vec<DriveInfo> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    };
+
+    const DRIVE_FIXED: u32 = 3;
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_RAMDISK: u32 = 6;
+    const DRIVE_CDROM: u32 = 5;
 
     let mask = unsafe { GetLogicalDrives() };
     let mut out = Vec::new();
@@ -87,22 +96,59 @@ fn enumerate_windows_drives() -> Vec<DriveInfo> {
         let letter = (b'A' + i as u8) as char;
         let root = format!("{letter}:\\");
         let wide: Vec<u16> = OsStr::new(&root).encode_wide().chain(Some(0)).collect();
-        let mut free_avail = 0u64;
-        let mut total = 0u64;
-        let mut total_free = 0u64;
-        let ok = unsafe {
-            GetDiskFreeSpaceExW(
-                wide.as_ptr(),
-                &mut free_avail,
-                &mut total,
-                &mut total_free,
-            )
+        let dtype = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        // Skip probing free space on optical/network drives so empty DVD drives or offline NAS shares never stall startup
+        let probe_fast = matches!(dtype, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK);
+        let (free_bytes, total_bytes) = if probe_fast {
+            let mut free_avail = 0u64;
+            let mut total = 0u64;
+            let mut total_free = 0u64;
+            let ok = unsafe {
+                GetDiskFreeSpaceExW(
+                    wide.as_ptr(),
+                    &mut free_avail,
+                    &mut total,
+                    &mut total_free,
+                )
+            };
+            if ok != 0 {
+                (Some(free_avail), Some(total))
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
         };
+
+        let mut label = format!("{letter}:");
+        if probe_fast && dtype != DRIVE_CDROM {
+            let mut vol_buf = [0u16; 128];
+            let ok_vol = unsafe {
+                GetVolumeInformationW(
+                    wide.as_ptr(),
+                    vol_buf.as_mut_ptr(),
+                    vol_buf.len() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if ok_vol != 0 {
+                let end = vol_buf.iter().position(|&c| c == 0).unwrap_or(vol_buf.len());
+                let vol_name = String::from_utf16_lossy(&vol_buf[..end]).trim().to_string();
+                if !vol_name.is_empty() {
+                    label = format!("{letter}: ({vol_name})");
+                }
+            }
+        }
+
         out.push(DriveInfo {
-            root: root.clone(),
-            label: format!("{letter}:"),
-            free_bytes: if ok != 0 { Some(free_avail) } else { None },
-            total_bytes: if ok != 0 { Some(total) } else { None },
+            root,
+            label,
+            free_bytes,
+            total_bytes,
         });
     }
     out
@@ -242,6 +288,7 @@ pub fn list_dir_sync(path_str: &str) -> Result<DirListing, String> {
         hidden_skipped,
         read_errors,
         first_read_error,
+        truncated: false,
     })
 }
 
@@ -261,9 +308,11 @@ pub async fn list_dir_recursive(path: String, max_files: Option<usize>) -> Resul
             return Err(format!("Folder does not exist: {path}"));
         }
         let mut entries = Vec::new();
+        let mut txt_keys = std::collections::HashSet::<String>::new();
         let mut hidden_skipped = 0usize;
         let mut read_errors = 0usize;
         let mut first_read_error = None;
+        let mut truncated = false;
 
         for item in WalkDir::new(&root)
             .follow_links(false)
@@ -305,11 +354,18 @@ pub async fn list_dir_recursive(path: String, max_files: Option<usize>) -> Resul
             }
             let p = entry.path();
             let ext = ext_lower(p);
+            if ext == "txt" {
+                txt_keys.insert(p.to_string_lossy().to_ascii_lowercase());
+                continue;
+            }
             let kind = classify_ext(&ext);
             if kind == MediaKind::Other {
                 continue;
             }
-            let has_caption_sidecar = p.with_extension("txt").is_file();
+            if entries.len() >= limit {
+                truncated = true;
+                break;
+            }
             let name = p
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -323,14 +379,23 @@ pub async fn list_dir_recursive(path: String, max_files: Option<usize>) -> Resul
                 ext,
                 size: meta.len(),
                 modified: modified_ms(&meta),
-                has_caption_sidecar,
+                has_caption_sidecar: false,
             });
-            if entries.len() >= limit {
-                break;
+        }
+
+        if !txt_keys.is_empty() {
+            for e in &mut entries {
+                let txt = Path::new(&e.path)
+                    .with_extension("txt")
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                if txt_keys.contains(&txt) {
+                    e.has_caption_sidecar = true;
+                }
             }
         }
 
-        entries.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        entries.sort_by_key(|a| a.name.to_ascii_lowercase());
 
         Ok(DirListing {
             path,
@@ -338,6 +403,7 @@ pub async fn list_dir_recursive(path: String, max_files: Option<usize>) -> Resul
             hidden_skipped,
             read_errors,
             first_read_error,
+            truncated,
         })
     })
     .await
@@ -412,12 +478,44 @@ pub async fn trash_files(paths: Vec<String>) -> Result<BatchOpResult, String> {
     .map_err(|e| format!("trash_files failed: {e}"))
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 #[tauri::command]
 pub async fn rename_file(path: String, new_name: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let clean = new_name.trim();
+        let clean = new_name.trim().trim_end_matches(['.', ' ']);
         if clean.is_empty()
+            || clean == "."
+            || clean == ".."
             || clean.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+            || is_windows_reserved_name(clean)
         {
             return Err("Invalid file name.".to_string());
         }
@@ -484,9 +582,15 @@ pub async fn move_files(paths: Vec<String>, target_dir: String) -> Result<BatchO
             match std::fs::rename(&src, &dst) {
                 Ok(_) => succeeded.push(dst.to_string_lossy().to_string()),
                 Err(_) => {
-                    // Cross-volume move: copy + remove
-                    match std::fs::copy(&src, &dst).and_then(|_| std::fs::remove_file(&src)) {
-                        Ok(_) => succeeded.push(dst.to_string_lossy().to_string()),
+                    // Cross-volume move: copy + remove (clean up dst if remove fails so no duplicate remains)
+                    match std::fs::copy(&src, &dst) {
+                        Ok(_) => match std::fs::remove_file(&src) {
+                            Ok(_) => succeeded.push(dst.to_string_lossy().to_string()),
+                            Err(e) => {
+                                let _ = std::fs::remove_file(&dst);
+                                failed.push((p, e.to_string()));
+                            }
+                        },
                         Err(e) => failed.push((p, e.to_string())),
                     }
                 }

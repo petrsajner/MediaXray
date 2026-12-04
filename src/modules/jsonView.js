@@ -4,11 +4,20 @@ import { h } from "./dom.js";
 
 function matchesFilter(value, q) {
   if (!q) return true;
-  try {
-    return JSON.stringify(value).toLowerCase().includes(q);
-  } catch {
+  if (value === null || value === undefined) return "null".includes(q);
+  const t = typeof value;
+  if (t === "string") return value.toLowerCase().includes(q);
+  if (t === "number" || t === "boolean") return String(value).toLowerCase().includes(q);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (matchesFilter(value[i], q)) return true;
+    }
     return false;
   }
+  for (const [k, v] of Object.entries(value)) {
+    if (k.toLowerCase().includes(q) || matchesFilter(v, q)) return true;
+  }
+  return false;
 }
 
 export function renderJsonTree(value, { filter = "", defaultExpandDepth = 2 } = {}) {

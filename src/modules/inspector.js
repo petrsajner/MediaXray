@@ -281,6 +281,7 @@ export function createInspector(rootEl, { callbacks }) {
     if (technical.colorChunks?.length) techRows.push(["Color/HDR", technical.colorChunks.join(", ")]);
     if (technical.hasAlpha) techRows.push(["Alpha", "Yes (Transparency)"]);
     if (technical.timecode) techRows.push(["Timecode", technical.timecode]);
+    if (meta.exif?.GPSCoordinates) techRows.push(["GPS Location", meta.exif.GPSCoordinates]);
     techRows.push(["Modified", fmtDate(technical.modifiedMs)]);
 
     bodyEl.appendChild(buildKvCard("Technical Info", techRows));
@@ -534,7 +535,11 @@ export function createInspector(rootEl, { callbacks }) {
   }
 
   function buildJsonSection(title, jsonValue, defaultSaveName, openByDefault, filter) {
-    const rawStr = JSON.stringify(jsonValue, null, 2);
+    let cachedStr = null;
+    const getRawStr = () => {
+      if (cachedStr === null) cachedStr = JSON.stringify(jsonValue, null, 2);
+      return cachedStr;
+    };
     return h(
       "details",
       { class: "raw-section", open: openByDefault },
@@ -553,7 +558,7 @@ export function createInspector(rootEl, { callbacks }) {
               onclick: async (e) => {
                 e.preventDefault();
                 e.stopPropagation();
-                await copyToClipboard(rawStr);
+                await copyToClipboard(getRawStr());
                 showToast("JSON copied to clipboard", "ok");
               },
             },
@@ -574,7 +579,7 @@ export function createInspector(rootEl, { callbacks }) {
                   filterExts: ["json"],
                 });
                 if (!outPath) return;
-                await invoke("save_text_file", { path: outPath, content: rawStr });
+                await invoke("save_text_file", { path: outPath, content: getRawStr() });
                 showToast("JSON saved", "ok");
               },
             },
@@ -586,10 +591,20 @@ export function createInspector(rootEl, { callbacks }) {
     );
   }
 
+  function expandTargetPaths(list) {
+    const out = [];
+    for (const e of list) {
+      if (e.isSeq && e.seqMembers?.length) out.push(...e.seqMembers);
+      else out.push(e.path);
+    }
+    return out;
+  }
+
   // ── TAB 3: EDIT & CLEAN (Lossless!) ──
   function renderEditClean(meta) {
     const targetList = currentSelection.length > 1 ? currentSelection : [currentEntry];
-    const multi = targetList.length > 1;
+    const targetPaths = expandTargetPaths(targetList);
+    const multi = targetPaths.length > 1;
 
     // Section A: Lossless Clean / Sanitize
     const cleanCard = h("div", { class: "meta-card" });
@@ -600,7 +615,7 @@ export function createInspector(rootEl, { callbacks }) {
         h(
           "span",
           { class: "meta-card-title" },
-          multi ? `Lossless Clean / Sanitize (${targetList.length} selected files)` : "Lossless Clean / Sanitize Metadata",
+          multi ? `Lossless Clean / Sanitize (${targetPaths.length} files)` : "Lossless Clean / Sanitize Metadata",
         ),
       ),
     );
@@ -615,44 +630,8 @@ export function createInspector(rootEl, { callbacks }) {
         ),
       );
     } else {
-      const modeCards = h(
-        "div",
-        { class: "mode-cards" },
-        h(
-          "div",
-          {
-            class: `mode-card${cleanMode === "bare" ? " active" : ""}`,
-            onclick: () => {
-              cleanMode = "bare";
-              renderBody();
-            },
-          },
-          h("input", { type: "radio", name: "clean-mode", checked: cleanMode === "bare" }),
-          h(
-            "div",
-            {},
-            h("div", { class: "mode-card-title" }, "Bare Clean (Strip All)"),
-            h("div", { class: "mode-card-desc" }, "Removes AI prompts, XMP, EXIF, C2PA, comments & video timestamps. Keeps pixels, color/HDR, orientation & alpha."),
-          ),
-        ),
-        h(
-          "div",
-          {
-            class: `mode-card${cleanMode === "keep_xmp" ? " active" : ""}`,
-            onclick: () => {
-              cleanMode = "keep_xmp";
-              renderBody();
-            },
-          },
-          h("input", { type: "radio", name: "clean-mode", checked: cleanMode === "keep_xmp" }),
-          h(
-            "div",
-            {},
-            h("div", { class: "mode-card-title" }, "Sanitize Provider (Keep XMP)"),
-            h("div", { class: "mode-card-desc" }, "Vividia whitelist mode: strips C2PA, provider leaks, EXIF & text chunks while preserving XMP."),
-          ),
-        ),
-      );
+      const bareRadio = h("input", { type: "radio", name: "clean-mode", checked: cleanMode === "bare" });
+      const keepRadio = h("input", { type: "radio", name: "clean-mode", checked: cleanMode === "keep_xmp" });
 
       const cleanBtn = h(
         "button",
@@ -663,7 +642,7 @@ export function createInspector(rootEl, { callbacks }) {
             if (cleanOverwrite) {
               const ok = await showConfirmModal({
                 title: "Overwrite Original File(s)?",
-                message: `This will permanently strip metadata directly in ${targetList.length} original file${multi ? "s" : ""}. Continue?`,
+                message: `This will permanently strip metadata directly in ${targetPaths.length} original file${multi ? "s" : ""}. Continue?`,
                 confirmLabel: "Overwrite Original",
                 danger: true,
               });
@@ -673,7 +652,7 @@ export function createInspector(rootEl, { callbacks }) {
             cleanBtn.textContent = "Cleaning…";
             try {
               const results = await invoke("clean_metadata_batch", {
-                paths: targetList.map((e) => e.path),
+                paths: targetPaths,
                 mode: cleanMode,
                 overwrite: cleanOverwrite,
               });
@@ -684,7 +663,7 @@ export function createInspector(rootEl, { callbacks }) {
                 else if (r.Err && !firstErr) firstErr = r.Err;
               }
               if (firstErr) {
-                showToast(`Cleaned ${okCount}/${targetList.length}. Error: ${firstErr}`, "warn", 5000);
+                showToast(`Cleaned ${okCount}/${targetPaths.length}. Error: ${firstErr}`, "warn", 5000);
               } else {
                 showToast(
                   cleanOverwrite
@@ -693,7 +672,7 @@ export function createInspector(rootEl, { callbacks }) {
                   "ok",
                 );
               }
-              callbacks.onFilesMutated?.(targetList.map((e) => e.path));
+              callbacks.onFilesMutated?.(targetPaths);
             } catch (err) {
               showToast(String(err), "err");
             } finally {
@@ -701,16 +680,13 @@ export function createInspector(rootEl, { callbacks }) {
             }
           },
         },
-        multi
-          ? `Clean ${targetList.length} Files`
-          : cleanOverwrite
-            ? "Clean & Overwrite Original"
-            : `Save Clean Copy (${cleanMode === "keep_xmp" ? "_sanitized" : "_clean"})`,
+        "",
       );
 
+      const cleanSafetyText = h("span", {}, "");
       const safetyRow = h(
         "div",
-        { class: `safety-row${cleanOverwrite ? " warn-overwrite" : ""}` },
+        { class: "safety-row" },
         h(
           "label",
           { class: "check-label" },
@@ -719,16 +695,68 @@ export function createInspector(rootEl, { callbacks }) {
             checked: cleanOverwrite,
             onchange: (e) => {
               cleanOverwrite = e.target.checked;
-              renderBody();
+              syncCleanControls();
             },
           }),
-          cleanOverwrite
-            ? "⚠ Overwrite original file(s) in place"
-            : "Safe default: save new copy (check to overwrite original)",
+          cleanSafetyText,
         ),
         cleanBtn,
       );
 
+      const bareCard = h(
+        "div",
+        {
+          class: "mode-card",
+          onclick: () => {
+            cleanMode = "bare";
+            syncCleanControls();
+          },
+        },
+        bareRadio,
+        h(
+          "div",
+          {},
+          h("div", { class: "mode-card-title" }, "Bare Clean (Strip All)"),
+          h("div", { class: "mode-card-desc" }, "Removes AI prompts, XMP, EXIF, C2PA, comments & video timestamps. Keeps pixels, color/HDR, orientation & alpha."),
+        ),
+      );
+      const keepCard = h(
+        "div",
+        {
+          class: "mode-card",
+          onclick: () => {
+            cleanMode = "keep_xmp";
+            syncCleanControls();
+          },
+        },
+        keepRadio,
+        h(
+          "div",
+          {},
+          h("div", { class: "mode-card-title" }, "Sanitize Provider (Keep XMP)"),
+          h("div", { class: "mode-card-desc" }, "Vividia whitelist mode: strips C2PA, provider leaks, EXIF & text chunks while preserving XMP."),
+        ),
+      );
+
+      const syncCleanControls = () => {
+        bareCard.classList.toggle("active", cleanMode === "bare");
+        keepCard.classList.toggle("active", cleanMode === "keep_xmp");
+        bareRadio.checked = cleanMode === "bare";
+        keepRadio.checked = cleanMode === "keep_xmp";
+        safetyRow.classList.toggle("warn-overwrite", cleanOverwrite);
+        cleanSafetyText.textContent = cleanOverwrite
+          ? "⚠ Overwrite original file(s) in place"
+          : "Safe default: save new copy (check to overwrite original)";
+        cleanBtn.className = cleanOverwrite ? "btn btn-danger" : "btn btn-primary";
+        cleanBtn.textContent = multi
+          ? `Clean ${targetPaths.length} Files`
+          : cleanOverwrite
+            ? "Clean & Overwrite Original"
+            : `Save Clean Copy (${cleanMode === "keep_xmp" ? "_sanitized" : "_clean"})`;
+      };
+      syncCleanControls();
+
+      const modeCards = h("div", { class: "mode-cards" }, bareCard, keepCard);
       cleanBody.append(modeCards, safetyRow);
     }
     cleanCard.appendChild(cleanBody);
@@ -913,9 +941,10 @@ export function createInspector(rootEl, { callbacks }) {
           editOverwrite ? "Save & Overwrite Original" : "Save Edited Copy (_edited)",
         );
 
+        const editSafetyText = h("span", {}, "");
         const editSafety = h(
           "div",
-          { class: `safety-row${editOverwrite ? " warn-overwrite" : ""}` },
+          { class: "safety-row" },
           h(
             "label",
             { class: "check-label" },
@@ -924,15 +953,22 @@ export function createInspector(rootEl, { callbacks }) {
               checked: editOverwrite,
               onchange: (e) => {
                 editOverwrite = e.target.checked;
-                renderBody();
+                syncEditSafety();
               },
             }),
-            editOverwrite
-              ? "⚠ Overwrite original file in place"
-              : "Safe default: save copy (_edited)",
+            editSafetyText,
           ),
           saveBtn,
         );
+        const syncEditSafety = () => {
+          editSafety.classList.toggle("warn-overwrite", editOverwrite);
+          editSafetyText.textContent = editOverwrite
+            ? "⚠ Overwrite original file in place"
+            : "Safe default: save copy (_edited)";
+          saveBtn.className = editOverwrite ? "btn btn-danger" : "btn btn-primary";
+          saveBtn.textContent = editOverwrite ? "Save & Overwrite Original" : "Save Edited Copy (_edited)";
+        };
+        syncEditSafety();
 
         editBody.append(
           h(
@@ -1027,6 +1063,10 @@ export function createInspector(rootEl, { callbacks }) {
       renderBody();
     },
     update(entry, meta, selection) {
+      if (entry?.path !== currentEntry?.path) {
+        cleanOverwrite = false;
+        editOverwrite = false;
+      }
       currentEntry = entry;
       currentMeta = meta;
       currentSelection = selection || [];

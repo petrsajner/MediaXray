@@ -56,8 +56,8 @@ fn read_box_header(file: &mut File, at: u64, file_len: u64) -> Option<([u8; 4], 
     Some((kind, header, size))
 }
 
-fn read_slice(file: &mut File, at: u64, len: usize) -> Option<Vec<u8>> {
-    let capped = len.min(4 * 1024 * 1024);
+fn read_slice(file: &mut File, at: u64, len: usize, max_bytes: usize) -> Option<Vec<u8>> {
+    let capped = len.min(max_bytes);
     file.seek(SeekFrom::Start(at)).ok()?;
     let mut buf = vec![0u8; capped];
     file.read_exact(&mut buf).ok()?;
@@ -169,14 +169,14 @@ pub fn parse_mp4_file(path: &Path) -> Option<Mp4Extracted> {
 
         match &kind {
             b"ftyp" if body_len >= 4 => {
-                if let Some(b) = read_slice(&mut file, body_at, body_len.min(64)) {
+                if let Some(b) = read_slice(&mut file, body_at, body_len.min(64), 64) {
                     let brand = String::from_utf8_lossy(&b[..4]).to_string();
                     out.is_mov = brand == "qt  ";
                     out.major_brand = Some(brand.trim().to_string());
                 }
             }
             b"uuid" if body_len >= 16 => {
-                if let Some(b) = read_slice(&mut file, body_at, body_len) {
+                if let Some(b) = read_slice(&mut file, body_at, body_len, 4 * 1024 * 1024) {
                     let uuid = &b[..16];
                     if uuid == XMP_UUID {
                         out.xmp_xml = Some(
@@ -197,9 +197,9 @@ pub fn parse_mp4_file(path: &Path) -> Option<Mp4Extracted> {
                 }
             }
             b"moov" => {
-                // Only inspect moov if reasonably sized (< 32 MB)
+                // Only inspect moov if reasonably sized (< 32 MB) without silently truncating at 4 MB
                 if body_len <= 32 * 1024 * 1024 {
-                    if let Some(b) = read_slice(&mut file, body_at, body_len) {
+                    if let Some(b) = read_slice(&mut file, body_at, body_len, 32 * 1024 * 1024) {
                         parse_moov_children(&b, &mut out);
                     }
                 }
@@ -207,7 +207,7 @@ pub fn parse_mp4_file(path: &Path) -> Option<Mp4Extracted> {
             b"meta" | b"udta" => {
                 out.has_udta_or_meta = true;
                 if body_len <= 4 * 1024 * 1024 {
-                    if let Some(b) = read_slice(&mut file, body_at, body_len) {
+                    if let Some(b) = read_slice(&mut file, body_at, body_len, 4 * 1024 * 1024) {
                         if b.windows(4).any(|w| w == b"c2pa" || w == b"jumb") {
                             out.c2pa_raw.extend_from_slice(&b);
                         }
